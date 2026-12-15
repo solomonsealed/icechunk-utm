@@ -261,7 +261,7 @@ func gdal(t *testing.T, name string, args ...string) string {
 		t.Fatalf("%s %s: %v\n%s%s", name, strings.Join(args, " "), err, out, stderr.String())
 	}
 	if stderr.Len() > 0 {
-		t.Logf("%s %s:\n%s", name, strings.Join(args, " "), stderr.String())
+		t.Errorf("%s %s: GDAL warned:\n%s", name, strings.Join(args, " "), stderr.String())
 	}
 	return string(out)
 }

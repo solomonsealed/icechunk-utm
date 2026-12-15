@@ -176,6 +176,11 @@ func TestOverviewsThroughMultiscales(t *testing.T) {
 	if err != nil || ms == nil {
 		t.Fatalf("multiscales: %v, %v", ms, err)
 	}
+	for _, l := range ms.Layout[1:] {
+		if len(l.Translation) != 2 || l.Translation[0] != 0 || l.Translation[1] != 0 {
+			t.Errorf("%s: translation %v, want 0, which GDAL reads", l.Asset, l.Translation)
+		}
+	}
 	for res, want := range map[float64]string{25: "25m", 60: "50m", 100: "100m", 700: "500m", 5000: "1km"} {
 		l, err := ms.LevelFor(res)
 		if err != nil || l.Asset != want {
