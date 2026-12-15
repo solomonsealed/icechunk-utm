@@ -36,3 +36,22 @@ jobs:
       - run: python -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
       - run: UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -v 2>&1 | tail -20
         shell: bash
+
+  gdal:
+    # GDAL reads what Go writes: the conventions, multiscales as overviews, and
+    # Blosc chunks. The release reads a plain Zarr copy. The nightly build also
+    # opens the repository through its Icechunk driver when it has one, and is
+    # allowed to fail, since master can break for reasons of its own.
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-full-3.13.4, ubuntu-full-latest]
+    runs-on: ubuntu-latest
+    container: ghcr.io/osgeo/gdal:${{ matrix.image }}
+    continue-on-error: ${{ matrix.image == 'ubuntu-full-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: UTM_GDAL=1 go test ./consistency/ -run GDAL -v

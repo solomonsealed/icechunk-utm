@@ -11,11 +11,19 @@ tools themselves when they are available.
 | A Go-written repository, across every kind of boundary, including overviews and a time series | icechunk-python, xarray, rioxarray, with PROJ deciding where cells are | Live, `UTM_PYTHON` | 45 windows, 1.55 million cells within the storage step |
 | icechunk-python committing on top, and Go reading that and writing on top of it | icechunk-python | Live, `UTM_PYTHON` | Passes |
 | CTrees' public biomass across the 20\|21 strip edge | Its Icechunk repository on S3 | Live, `UTM_LIVE` | Passes: see below |
+| A Go-written repository across the 32\|33 edge: the conventions, `multiscales` as overviews, scale and fill, Blosc chunks, and the value at a cell centre at every level | GDAL 3.13.4's Zarr driver on a plain Zarr copy, and GDAL 3.14's Icechunk driver on the repository itself | Live, `UTM_GDAL`, in CI | 16 cells in both zones match Go's, through both drivers. 3.14 is checked against its nightly build, 3.14.0beta1 |
 
 The live CTrees test reads two time steps of a box at 60°W into a `(time, y, x)`
 layer at 100 m, in one commit, and rebuilds overviews. Each zone samples the
 source on its own, so the overlap shows how far two independent resamplings of
 noisy 99 m data differ: median 3.7 Mg/ha, 95th percentile 25 Mg/ha.
+
+GDAL warns that it ignores each overview's `multiscales` `transform.translation`.
+This library writes `(f − 1) / 2` for a step of factor `f`, the offset between
+cell centres: 0.5 for 2 and 2 for 5. GDAL places each level by its own
+`spatial:transform` instead, so the levels still line up. The convention's
+README shows both 0.5 and 0 for a factor of 2 without defining the units, and
+geozarr-go's `BuildPyramid` writes 0.
 
 ## Running
 
@@ -25,6 +33,7 @@ go test ./...                         # replays recordings; no Python, network o
 python3.13 -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
 UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -run StandardReaders -v
 UTM_LIVE=1 go test ./consistency/ -run CTrees -v     # reads s3://ctrees-agb-100m-global
+UTM_GDAL=1 go test ./consistency/ -run GDAL -v       # needs GDAL 3.13 or later on the PATH
 ```
 
 To re-record, with GDAL's `gdalwarp` and `gdaladdo` on the PATH:
@@ -37,7 +46,6 @@ To re-record, with GDAL's `gdalwarp` and `gdaladdo` on the PATH:
 
 ## Not checked yet
 
-- GDAL 3.13 or later reading the conventions and `multiscales`, and GDAL 3.14's
-  Icechunk driver: GDAL here is 3.10.1.
+- GDAL 3.14's Icechunk driver as released: CI runs the nightly build until then.
 - Opening a repository written by `utm`, the Rust build, which isn't public yet.
 - Real R2 and workerd: everything ran on local disk, in memory, or in Node.
