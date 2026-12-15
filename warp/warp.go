@@ -1,0 +1,423 @@
+// Package warp samples a georeferenced raster onto a grid: nearest, bilinear
+// and mode, supersampled where the raster is finer than the grid's cells.
+// Each grid cell is sampled from the raster directly, so nothing is resampled
+// twice.
+package warp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+
+	geozarr "github.com/solomonsealed/geozarr-go"
+	"github.com/solomonsealed/icechunk-utm/space"
+)
+
+// A Kernel is how a grid cell is computed from raster cells.
+type Kernel int
+
+const (
+	// Bilinear interpolates between the four nearest raster cell centres.
+	// A sample is no-data when less than half its weight is valid.
+	Bilinear Kernel = iota
+	// Nearest takes the raster cell at the grid cell's centre.
+	Nearest
+	// Mode takes the commonest raster cell under the grid cell, for classes.
+	Mode
+)
+
+// maxSubsamples bounds the sub-samples per axis where a raster is finer than a
+// grid cell.
+const maxSubsamples = 8
+
+// MaxReadCells is the most raster cells a Fill reads unless the Raster says.
+const MaxReadCells = 1 << 26
+
+// ErrTooLarge means a grid cell block needs more raster cells than the limit.
+var ErrTooLarge = errors.New("warp: too many raster cells for one read")
+
+// A Raster is what Fill samples.
+type Raster struct {
+	// Grid is the raster's lattice.
+	Grid space.Grid
+	// Read returns a block of raster cells, row-major, NaN where there is no
+	// data. It must be safe for concurrent use.
+	Read func(ctx context.Context, row, col, rows, cols int) ([]float64, error)
+	// MaxCells limits one read: MaxReadCells if zero.
+	MaxCells int
+}
+
+// Fill samples r at the cell centres of g. It sets dst and valid where the
+// raster has an answer, and leaves other cells alone. A nil mask means every
+// cell; otherwise cells it clears are skipped.
+func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, dst []float64, valid []bool) error {
+	if g.Rows == 0 || g.Cols == 0 {
+		return nil
+	}
+	f, err := newMapping(r, g)
+	if err != nil {
+		return err
+	}
+	// How raster position changes along the grid's columns and rows sets the
+	// mesh's tolerance and the sub-samples. It can vary wildly: over a pole a
+	// lat/lon raster's longitude turns through 360° in one cell. So the
+	// tolerance comes from the smallest change seen, which is the strictest.
+	d, lo, hi, ok := f.probe()
+	if !ok {
+		return nil // no probed cell is in the raster's domain
+	}
+	if k == Bilinear && d.aligned(f, g) {
+		k = Nearest // pixels coincide: copy them, with no interpolation noise
+	}
+	m := space.NewMesh(g.Rows, g.Cols, f.step, 5e-4*lo, f.at)
+
+	umin, umax, vmin, vmax, ok := m.Range(g.Rows, g.Cols, 16)
+	if !ok {
+		return nil
+	}
+	// The block must reach every cell a kernel touches. In an exact mesh Range
+	// only saw every 16th cell, and the mapping can bend between them.
+	pad := 2 + hi
+	exact := m.Exact()
+	if exact {
+		pad += 16 * hi
+	}
+	b, err := readBlock(ctx, r, f, umin-pad, umax+pad, vmin-pad, vmax+pad)
+	if err != nil {
+		return err
+	}
+	if b == nil {
+		return nil
+	}
+
+	nx, ny := d.subsamples()
+	var modes []float64
+	for row := range g.Rows {
+		for col := range g.Cols {
+			i := row*g.Cols + col
+			if mask != nil && !mask[i] {
+				continue
+			}
+			u, v, ok := m.At(row, col)
+			if !ok {
+				continue
+			}
+			if k == Nearest {
+				if val := b.at(int(math.Floor(v+0.5)), int(math.Floor(u+0.5))); !math.IsNaN(val) {
+					dst[i], valid[i] = val, true
+				}
+				continue
+			}
+			// A sub-sample's position, a fraction of a cell from the centre: from
+			// the mesh's smooth mapping, or exactly where the mesh gave up.
+			at := func(ax, by float64) (float64, float64, bool) {
+				if exact {
+					return f.pos(float64(col)+0.5+ax, float64(row)+0.5+by)
+				}
+				return u + ax*d.uc + by*d.ur, v + ax*d.vc + by*d.vr, true
+			}
+			cx, cy := nx, ny
+			if exact {
+				if ld, ok := f.derivsAt(float64(col)+0.5, float64(row)+0.5); ok {
+					cx, cy = ld.subsamples()
+				} else {
+					cx, cy = 1, 1
+				}
+			}
+			if k == Bilinear && cx == 1 && cy == 1 {
+				if val, ok := b.bilinear(u, v); ok {
+					dst[i], valid[i] = val, true
+				}
+				continue
+			}
+			sum, n := 0.0, 0
+			modes = modes[:0]
+			for j := range cy {
+				by := (float64(j)+0.5)/float64(cy) - 0.5
+				for h := range cx {
+					su, sv, ok := at((float64(h)+0.5)/float64(cx)-0.5, by)
+					if !ok {
+						continue
+					}
+					if k == Bilinear {
+						if val, ok := b.bilinear(su, sv); ok {
+							sum += val
+							n++
+						}
+					} else if val := b.at(int(math.Floor(sv+0.5)), int(math.Floor(su+0.5))); !math.IsNaN(val) {
+						modes = append(modes, val)
+						n++
+					}
+				}
+			}
+			if n == 0 || 2*n < cx*cy {
+				continue
+			}
+			if k == Bilinear {
+				dst[i], valid[i] = sum/float64(n), true
+			} else {
+				dst[i], valid[i] = commonest(modes), true
+			}
+		}
+	}
+	return nil
+}
+
+// commonest returns the commonest value, the smallest on a tie.
+func commonest(v []float64) float64 {
+	slices.Sort(v)
+	best, bestN := v[0], 0
+	for i := 0; i < len(v); {
+		j := i
+		for j < len(v) && v[j] == v[i] {
+			j++
+		}
+		if j-i > bestN {
+			best, bestN = v[i], j-i
+		}
+		i = j
+	}
+	return best
+}
+
+// mapping takes a grid cell to fractional raster position, with raster cell
+// centres on integers (u along columns, v along rows).
+type mapping struct {
+	r       *Raster
+	g       space.Grid
+	inv     [6]float64
+	lonlat  bool    // the raster has longitude and latitude coordinates
+	lonRef  float64 // the grid centre's longitude
+	lonBase float64 // the same longitude, near the raster's
+	period  int     // raster columns per 360°, if the raster wraps
+	step    int
+	sameCRS bool
+}
+
+func newMapping(r *Raster, g space.Grid) (*mapping, error) {
+	inv, err := invert(r.Grid.Transform)
+	if err != nil {
+		return nil, err
+	}
+	f := &mapping{r: r, g: g, inv: inv, lonlat: r.Grid.CRS.IsGeographic()}
+	x0, y0 := g.Centre(0, 0)
+	x1, y1 := g.Centre(g.Rows-1, g.Cols-1)
+	cell := 1.0
+	if g.Rows > 1 || g.Cols > 1 {
+		cell = math.Hypot(x1-x0, y1-y0) / math.Hypot(float64(g.Rows-1), float64(g.Cols-1))
+	}
+	if g.CRS.IsGeographic() {
+		cell *= 111_000
+	}
+	f.step = min(max(int(2000/cell), 1), 32)
+	if f.lonlat {
+		cx, cy := g.Centre(g.Rows/2, g.Cols/2)
+		if lon, _, err := g.CRS.Inverse(cx, cy); err == nil {
+			f.lonRef = lon
+		}
+		// Bring the grid's longitudes near the raster's middle, which may run
+		// from 0 to 360, or past 180.
+		mx, _ := r.Grid.Transform.Apply(float64(r.Grid.Cols)/2, float64(r.Grid.Rows)/2)
+		f.lonBase = mx + space.WrapLon(f.lonRef-mx)
+		w := math.Abs(r.Grid.Transform[0]) * float64(r.Grid.Cols)
+		if math.Abs(w-360) < math.Abs(r.Grid.Transform[0])/2 {
+			f.period = r.Grid.Cols
+		}
+	}
+	return f, nil
+}
+
+func (f *mapping) at(row, col int) (u, v float64, ok bool) {
+	return f.pos(float64(col)+0.5, float64(row)+0.5)
+}
+
+// pos maps a fractional grid position, with cell corners on integers.
+func (f *mapping) pos(col, row float64) (u, v float64, ok bool) {
+	x, y := f.g.Transform.Apply(col, row)
+	lon, lat, err := f.g.CRS.Inverse(x, y)
+	if err != nil {
+		return 0, 0, false
+	}
+	var sx, sy float64
+	if f.lonlat {
+		sx, sy = f.lonBase+space.WrapLon(lon-f.lonRef), lat
+	} else if sx, sy, err = f.r.Grid.CRS.Forward(lon, lat); err != nil {
+		return 0, 0, false
+	}
+	c, r := f.inv[0]*sx+f.inv[1]*sy+f.inv[2], f.inv[3]*sx+f.inv[4]*sy+f.inv[5]
+	return c - 0.5, r - 0.5, true
+}
+
+// derivs are the raster's change in position per grid cell.
+type derivs struct{ uc, vc, ur, vr float64 }
+
+// derivsAt returns the derivatives at a fractional grid position.
+func (f *mapping) derivsAt(col, row float64) (derivs, bool) {
+	u0, v0, ok0 := f.pos(col-0.5, row)
+	u1, v1, ok1 := f.pos(col+0.5, row)
+	u2, v2, ok2 := f.pos(col, row-0.5)
+	u3, v3, ok3 := f.pos(col, row+0.5)
+	return derivs{u1 - u0, v1 - v0, u3 - u2, v3 - v2}, ok0 && ok1 && ok2 && ok3
+}
+
+func (d derivs) scale() float64 {
+	return max(math.Abs(d.uc), math.Abs(d.vc), math.Abs(d.ur), math.Abs(d.vr))
+}
+
+// subsamples returns enough sub-samples per axis that each is no wider than a
+// raster cell.
+func (d derivs) subsamples() (nx, ny int) {
+	nx = int(math.Ceil(max(math.Abs(d.uc), math.Abs(d.vc)) - 1e-6))
+	ny = int(math.Ceil(max(math.Abs(d.ur), math.Abs(d.vr)) - 1e-6))
+	return min(max(nx, 1), maxSubsamples), min(max(ny, 1), maxSubsamples)
+}
+
+// probe returns the derivatives near the grid's centre, and the smallest and
+// largest scale at a few cells that map.
+func (f *mapping) probe() (d derivs, lo, hi float64, ok bool) {
+	lo = math.Inf(1)
+	for _, p := range [][2]int{{2, 2}, {1, 1}, {1, 3}, {3, 1}, {3, 3}, {0, 0}, {0, 4}, {4, 0}, {4, 4}} {
+		r, c := float64((f.g.Rows-1)*p[0]/4)+0.5, float64((f.g.Cols-1)*p[1]/4)+0.5
+		pd, good := f.derivsAt(c, r)
+		if !good {
+			continue
+		}
+		if !ok {
+			d, ok = pd, true
+		}
+		lo, hi = min(lo, pd.scale()), max(hi, pd.scale())
+	}
+	return d, max(lo, 1e-9), hi, ok
+}
+
+// aligned reports whether grid cells coincide with raster cells: the same size,
+// and raster positions on whole cells at the grid's corners and centre.
+func (d derivs) aligned(f *mapping, g space.Grid) bool {
+	const eps = 1e-6
+	if math.Abs(math.Abs(d.uc)-1) > eps || math.Abs(math.Abs(d.vr)-1) > eps || math.Abs(d.ur) > eps || math.Abs(d.vc) > eps {
+		return false
+	}
+	for _, p := range [][2]int{{0, 0}, {0, g.Cols - 1}, {g.Rows - 1, 0}, {g.Rows - 1, g.Cols - 1}, {g.Rows / 2, g.Cols / 2}} {
+		u, v, ok := f.at(p[0], p[1])
+		if !ok || math.Abs(u-math.Round(u)) > 1e-4 || math.Abs(v-math.Round(v)) > 1e-4 {
+			return false
+		}
+	}
+	return true
+}
+
+func invert(t geozarr.Affine) ([6]float64, error) {
+	det := t[0]*t[4] - t[1]*t[3]
+	if det == 0 {
+		return [6]float64{}, fmt.Errorf("warp: singular transform %v", t)
+	}
+	a, b, d, e := t[4]/det, -t[1]/det, -t[3]/det, t[0]/det
+	return [6]float64{a, b, -(a*t[2] + b*t[5]), d, e, -(d*t[2] + e*t[5])}, nil
+}
+
+// block holds the raster cells a Fill needs.
+type block struct {
+	row, col   int
+	rows, cols int
+	period     int // set when the block holds every column of a wrapping raster
+	data       []float64
+}
+
+func readBlock(ctx context.Context, r *Raster, f *mapping, umin, umax, vmin, vmax float64) (*block, error) {
+	row0 := max(int(math.Floor(vmin)), 0)
+	row1 := min(int(math.Ceil(vmax))+1, r.Grid.Rows)
+	col0, col1 := int(math.Floor(umin)), int(math.Ceil(umax))+1
+	if f.period == 0 {
+		col0, col1 = max(col0, 0), min(col1, r.Grid.Cols)
+	}
+	if row0 >= row1 || col0 >= col1 {
+		return nil, nil
+	}
+	limit := r.MaxCells
+	if limit == 0 {
+		limit = MaxReadCells
+	}
+	b := &block{row: row0, col: col0, rows: row1 - row0, cols: col1 - col0}
+	if f.period > 0 && b.cols >= f.period {
+		b.cols, b.period = f.period, f.period
+	}
+	if b.rows*b.cols > limit {
+		return nil, fmt.Errorf("%w: %d × %d", ErrTooLarge, b.rows, b.cols)
+	}
+	if f.period == 0 || b.period > 0 {
+		start := col0
+		if b.period > 0 {
+			start = 0
+			b.col = 0
+		}
+		data, err := r.Read(ctx, row0, start, b.rows, b.cols)
+		if err != nil {
+			return nil, err
+		}
+		b.data = data
+		return b, nil
+	}
+	// A wrapping raster, across its edge: up to two reads.
+	b.data = make([]float64, b.rows*b.cols)
+	for c := 0; c < b.cols; {
+		start := mod(col0+c, f.period)
+		n := min(b.cols-c, f.period-start)
+		data, err := r.Read(ctx, row0, start, b.rows, n)
+		if err != nil {
+			return nil, err
+		}
+		for i := range b.rows {
+			copy(b.data[i*b.cols+c:i*b.cols+c+n], data[i*n:(i+1)*n])
+		}
+		c += n
+	}
+	return b, nil
+}
+
+func mod(a, n int) int {
+	a %= n
+	if a < 0 {
+		a += n
+	}
+	return a
+}
+
+// at returns a raster cell, NaN outside the block.
+func (b *block) at(row, col int) float64 {
+	r, c := row-b.row, col-b.col
+	if b.period > 0 {
+		c = mod(c, b.period)
+	}
+	if r < 0 || c < 0 || r >= b.rows || c >= b.cols {
+		return math.NaN()
+	}
+	return b.data[r*b.cols+c]
+}
+
+// bilinear interpolates at a fractional position. A sample with less than half
+// its weight valid is no-data, so a raster's area reaches its outer edge.
+func (b *block) bilinear(u, v float64) (float64, bool) {
+	fu, fv := math.Floor(u), math.Floor(v)
+	c, r := int(fu), int(fv)
+	fx, fy := u-fu, v-fv
+	sum, weight := 0.0, 0.0
+	add := func(row, col int, w float64) {
+		if w == 0 {
+			return
+		}
+		if s := b.at(row, col); !math.IsNaN(s) {
+			sum += s * w
+			weight += w
+		}
+	}
+	add(r, c, (1-fx)*(1-fy))
+	add(r, c+1, fx*(1-fy))
+	add(r+1, c, (1-fx)*fy)
+	add(r+1, c+1, fx*fy)
+	if weight < 0.5 {
+		return 0, false
+	}
+	return sum / weight, true
+}

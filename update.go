@@ -1,0 +1,399 @@
+package utmdb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-utm/space"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+// Source is where Update gets values.
+type Source interface {
+	// Bounds is a box in WGS 84 holding everything the source can answer.
+	Bounds(ctx context.Context) (space.Box, error)
+	// Frame names the source's horizontal frame and, for heights, its vertical
+	// datum.
+	Frame() space.Frame
+	// Fill answers for the cell centres of one window of one zone, at most a
+	// chunk. It sets dst, in physical units, and valid, for row-major cells it
+	// has an answer for. A cell left invalid keeps its stored value, and a NaN
+	// answer erases it. A source samples from its own data, once per zone. Fill
+	// must be safe for concurrent use if UpdateOptions.Concurrency is above 1.
+	Fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error
+}
+
+// A Patch is one source applied to one variable of a layer.
+type Patch struct {
+	Layer string
+	// Variable defaults to the layer's own.
+	Variable string
+	// At is the index along the layer's dimensions before (y, x).
+	At     []uint64
+	Source Source
+	// Merge combines a cell's stored value (NaN for none) with the source's.
+	// The source's value replaces it if nil.
+	Merge func(old, new float64) float64
+	// AssumeFrame accepts a source in another frame, for a stated reason, which
+	// goes in the commit's metadata.
+	AssumeFrame string
+}
+
+// UpdateOptions tunes Update.
+type UpdateOptions struct {
+	// Job identifies the update. Queues deliver at least once, so an update
+	// whose job already committed returns that commit and writes nothing.
+	Job string
+	// Message is the commit message.
+	Message string
+	// Metadata goes in the commit. It is kept small, on purpose: it stays in the
+	// repo object, which every commit rewrites.
+	Metadata map[string]any
+	// Concurrency is the chunks worked on at once. 1 if zero, as in a Worker.
+	Concurrency int
+}
+
+// A Result says what an update did.
+type Result struct {
+	// Snapshot is the commit, zero if nothing changed.
+	Snapshot icechunk.SnapshotID
+	// Chunks counts the chunks written per zone.
+	Chunks map[space.Zone]int
+	// AlreadyApplied reports that the job had committed before.
+	AlreadyApplied bool
+}
+
+const (
+	jobKey      = "utm:job"
+	assumedKey  = "utm:assumed_frame"
+	maxMetadata = 4096
+	maxAttempts = 32
+	jobLookback = 1000
+)
+
+// Update applies patches in one atomic commit: a patch across a zone boundary
+// appears in both zones or in neither. A conflict means another commit wrote
+// the same chunk, so the update re-runs from the new tip. Overviews aren't
+// touched: RebuildOverviews catches them up in a commit of its own.
+func (db *DB) Update(ctx context.Context, opts *UpdateOptions, patches ...Patch) (*Result, error) {
+	if opts == nil {
+		opts = &UpdateOptions{}
+	}
+	md := map[string]any{}
+	for k, v := range opts.Metadata {
+		md[k] = v
+	}
+	if opts.Job != "" {
+		md[jobKey] = opts.Job
+		id, found, err := db.findJob(ctx, opts.Job)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return &Result{Snapshot: id, Chunks: map[space.Zone]int{}, AlreadyApplied: true}, nil
+		}
+	}
+	var assumed []string
+	for _, p := range patches {
+		if p.AssumeFrame != "" {
+			assumed = append(assumed, p.AssumeFrame)
+		}
+	}
+	if assumed != nil {
+		md[assumedKey] = assumed
+	}
+	raw, err := json.Marshal(md)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxMetadata {
+		return nil, fmt.Errorf("%w: %d bytes, over %d", ErrMetadata, len(raw), maxMetadata)
+	}
+	for attempt := 1; ; attempt++ {
+		res, err := db.apply(ctx, opts, md, patches)
+		if err == nil || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
+			return res, err
+		}
+		if err := backoff(ctx, attempt); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// backoff waits before re-running after a conflict: randomly, up to 2^attempt
+// × 10 ms and at most 2 s, so writers on one chunk land one after another.
+func backoff(ctx context.Context, attempt int) error {
+	limit := min(10*time.Millisecond<<min(attempt, 8), 2*time.Second)
+	select {
+	case <-time.After(rand.N(limit)):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (db *DB) findJob(ctx context.Context, job string) (icechunk.SnapshotID, bool, error) {
+	n := 0
+	for si, err := range db.repo.Ancestry(ctx, icechunk.AtBranch(db.Branch)) {
+		if err != nil {
+			return icechunk.SnapshotID{}, false, err
+		}
+		if si.Metadata[jobKey] == job {
+			return si.ID, true, nil
+		}
+		if n++; n == jobLookback {
+			break
+		}
+	}
+	return icechunk.SnapshotID{}, false, nil
+}
+
+func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any, patches []Patch) (*Result, error) {
+	s, err := db.repo.WritableSession(ctx, db.Branch)
+	if err != nil {
+		return nil, err
+	}
+	res := &Result{Chunks: map[space.Zone]int{}}
+	layers := map[string]*layerInfo{}
+	for _, p := range patches {
+		l := layers[p.Layer]
+		if l == nil {
+			if l, err = loadLayer(s, p.Layer); err != nil {
+				return nil, err
+			}
+			layers[p.Layer] = l
+		}
+		u, err := newPatchRun(s, l, p, res)
+		if err != nil {
+			return nil, err
+		}
+		if err := u.run(ctx, opts.Concurrency); err != nil {
+			return nil, err
+		}
+	}
+	total := 0
+	for _, n := range res.Chunks {
+		total += n
+	}
+	if total == 0 {
+		return res, nil
+	}
+	msg := opts.Message
+	if msg == "" {
+		var names []string
+		for name := range layers {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		msg = fmt.Sprintf("update %s: %d chunks", strings.Join(names, ", "), total)
+	}
+	id, err := s.Commit(ctx, msg, &icechunk.CommitOptions{Rebase: true, Metadata: md})
+	if errors.Is(err, icechunk.ErrNoChanges) { // only erased what wasn't there
+		return &Result{Chunks: map[space.Zone]int{}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	res.Snapshot = id
+	return res, nil
+}
+
+// patchRun writes one patch's chunks.
+type patchRun struct {
+	s        *icechunk.Session
+	layer    *layerInfo
+	variable string
+	patch    Patch
+	res      *Result
+	chunk    uint64
+
+	mu     sync.Mutex
+	arrays map[space.Zone]*openArray
+}
+
+type openArray struct {
+	a *zarr.Array
+	c *codec
+}
+
+func newPatchRun(s *icechunk.Session, l *layerInfo, p Patch, res *Result) (*patchRun, error) {
+	v, err := l.variable(p.Variable)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.checkAt(p.At); err != nil {
+		return nil, err
+	}
+	f := p.Source.Frame()
+	if p.AssumeFrame == "" {
+		if f.Horizontal != space.WGS84 {
+			return nil, fmt.Errorf("%w: %q, want %s (or Patch.AssumeFrame, with the reason)", ErrFrame, f.Horizontal, space.WGS84)
+		}
+		if l.Vertical != "" && f.Vertical != l.Vertical {
+			return nil, fmt.Errorf("%w: vertical datum %q, want %q", ErrFrame, f.Vertical, l.Vertical)
+		}
+	}
+	return &patchRun{s: s, layer: l, variable: v.Name, patch: p, res: res, chunk: l.SpatialChunk, arrays: map[space.Zone]*openArray{}}, nil
+}
+
+func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if a := u.arrays[z]; a != nil {
+		return a, nil
+	}
+	if !u.layer.hasZone(z) {
+		return nil, fmt.Errorf("%w: %s in %q", ErrZone, z, u.layer.Name)
+	}
+	a, err := u.s.OpenArray(ctx, arrayPath(z, u.layer.Name, u.layer.native, u.variable))
+	if err != nil {
+		return nil, err
+	}
+	c, err := newCodec(a)
+	if err != nil {
+		return nil, err
+	}
+	u.arrays[z] = &openArray{a, c}
+	return u.arrays[z], nil
+}
+
+func (u *patchRun) run(ctx context.Context, concurrency int) error {
+	box, err := u.patch.Source.Bounds(ctx)
+	if err != nil {
+		return err
+	}
+	windows := space.Cover(box, u.layer.native)
+	if concurrency <= 1 {
+		var b buffers
+		for _, zw := range windows {
+			for w := range zw.Chunks(u.chunk) {
+				if err := u.window(ctx, w, &b); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	tasks := make(chan space.Window)
+	var wg sync.WaitGroup
+	for range concurrency {
+		wg.Go(func() {
+			var b buffers
+			for w := range tasks {
+				if ctx.Err() != nil {
+					continue
+				}
+				if err := u.window(ctx, w, &b); err != nil {
+					cancel(err)
+				}
+			}
+		})
+	}
+send:
+	for _, zw := range windows {
+		for w := range zw.Chunks(u.chunk) {
+			select {
+			case tasks <- w:
+			case <-ctx.Done():
+				break send
+			}
+		}
+	}
+	close(tasks)
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+// buffers are reused between windows: repeated large allocations are most of a
+// Worker's peak memory.
+type buffers struct {
+	dst   []float64
+	valid []bool
+}
+
+func (b *buffers) reset(n int) {
+	if cap(b.dst) < n {
+		b.dst, b.valid = make([]float64, n), make([]bool, n)
+	}
+	b.dst, b.valid = b.dst[:n], b.valid[:n]
+	clear(b.valid)
+}
+
+// window writes one window, at most a chunk.
+func (u *patchRun) window(ctx context.Context, w space.Window, b *buffers) error {
+	all, none := w.Held()
+	if none {
+		return nil
+	}
+	b.reset(w.Len())
+	if err := u.patch.Source.Fill(ctx, w, b.dst, b.valid); err != nil {
+		return err
+	}
+	if !all {
+		w.ClearUnheld(b.valid)
+	}
+	count := 0
+	for _, v := range b.valid {
+		if v {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	oa, err := u.array(ctx, w.Zone)
+	if err != nil {
+		return err
+	}
+	chunk := w.Chunk(u.chunk)
+	lead := len(u.patch.At)
+	start := append(slices.Clone(u.patch.At), chunk.Row, chunk.Col)
+	shape := make([]uint64, lead+2)
+	for i := range lead {
+		shape[i] = 1
+	}
+	shape[lead], shape[lead+1] = chunk.Rows, chunk.Cols
+
+	// A chunk the window replaces whole needs no read.
+	var nd *zarr.NDArray
+	if chunk == w && count == w.Len() && u.patch.Merge == nil {
+		dt := oa.a.DataType()
+		nd = &zarr.NDArray{Shape: shape, DataType: dt, Data: make([]byte, w.Len()*dt.Size)}
+	} else if nd, err = oa.a.Read(ctx, start, shape); err != nil {
+		return err
+	}
+	rowOff, colOff := int(w.Row-chunk.Row), int(w.Col-chunk.Col)
+	for r := range int(w.Rows) {
+		for c := range int(w.Cols) {
+			i := r*int(w.Cols) + c
+			if !b.valid[i] {
+				continue
+			}
+			j := (r+rowOff)*int(chunk.Cols) + c + colOff
+			v := b.dst[i]
+			if u.patch.Merge != nil {
+				v = u.patch.Merge(oa.c.decode(nd.Data, j), v)
+			}
+			if err := oa.c.encode(nd.Data, j, v); err != nil {
+				return fmt.Errorf("%s zone %s: %w", u.layer.Name, w.Zone, err)
+			}
+		}
+	}
+	if err := oa.a.Write(ctx, start, nd); err != nil {
+		return err
+	}
+	u.mu.Lock()
+	u.res.Chunks[w.Zone]++
+	u.mu.Unlock()
+	return nil
+}

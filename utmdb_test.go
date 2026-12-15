@@ -1,0 +1,1091 @@
+package utmdb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	geozarr "github.com/solomonsealed/geozarr-go"
+	"github.com/solomonsealed/geozarr-go/icechunksrc"
+	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/storage"
+	"github.com/solomonsealed/icechunk-utm/source"
+	"github.com/solomonsealed/icechunk-utm/space"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+var ctx = context.Background()
+
+func newDB(t *testing.T) *DB {
+	t.Helper()
+	db, err := Create(ctx, storage.NewMemory(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// surface is smooth everywhere, across the antimeridian and at the poles, so any
+// cell's value can be checked from where the cell is.
+func surface(lon, lat float64) float64 {
+	sl, cl := math.Sincos(lon * math.Pi / 180)
+	sp, cp := math.Sincos(lat * math.Pi / 180)
+	return 100*cp*cl + 200*cp*sl + 300*sp
+}
+
+var elevation = Layer{Name: "surface", DataType: "int32", Fill: int32(math.MinInt32), ScaleFactor: 0.01, Units: "m", Native: space.M25}
+
+func always(lon, lat float64) (float64, bool) { return surface(lon, lat), true }
+
+func TestCreateAndOpen(t *testing.T) {
+	st := storage.NewMemory(nil)
+	if _, err := Create(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := s.Nodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 64 { // the root, /layers and 62 zones
+		t.Errorf("%d nodes", len(nodes))
+	}
+
+	plain := storage.NewMemory(nil)
+	if _, err := icechunk.Create(ctx, plain, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(ctx, plain, nil); !errors.Is(err, ErrNotGrid) {
+		t.Errorf("a plain repository: %v", err)
+	}
+}
+
+func TestCreateSplitsManifests(t *testing.T) {
+	db := newDB(t)
+	cfg, err := db.repo.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fmt.Sprint(cfg), "^y$") {
+		t.Fatalf("stored config has no split rules: %v", cfg)
+	}
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	// Northing 4,600,000 m (about 41.55°N on zone 33's meridian) is the edge
+	// between rows 191 and 192 of 25 km chunks, which are in different splits.
+	box := space.Box{West: 15, South: 41.45, East: 15.05, North: 41.65}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: source.Func{Box: box, At: always}}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := arrayPath(33, "surface", space.M25, "surface")
+	splits := map[[2]uint32]bool{}
+	for e, err := range s.ChunkRefs(ctx, path) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		splits[[2]uint32{e.Coords[0] / 64, e.Coords[1] / 64}] = true
+	}
+	if len(splits) != 2 {
+		t.Fatalf("the box touches %d splits, want 2", len(splits))
+	}
+	n, err := s.Node(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(n.Array.Manifests); got != 2 {
+		t.Errorf("%d manifests, want one per split (2)", got)
+	}
+}
+
+func TestCreateLayer(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := s.Nodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 64, the layer's group, and in 62 zones: a group, then 5 levels of a group and an array.
+	if want := 64 + 1 + 62*(1+5*2); len(nodes) != want {
+		t.Errorf("%d nodes, want %d", len(nodes), want)
+	}
+	if err := db.CreateLayer(ctx, elevation); !errors.Is(err, ErrInvalidLayer) {
+		t.Errorf("a second layer of the name: %v", err)
+	}
+	for name, l := range map[string]Layer{
+		"bad name":       {Name: "a/b", DataType: "int32", Fill: int32(0), Native: space.M25},
+		"no level":       {Name: "a", DataType: "int32", Fill: int32(0), Native: 37},
+		"no fill":        {Name: "a", DataType: "int32", Native: space.M25},
+		"string":         {Name: "a", DataType: "string", Native: space.M25},
+		"large chunks":   {Name: "a", DataType: "float64", Native: space.M25, Dims: []Dim{{Name: "time", Size: 26, Chunk: 26}}},
+		"bad dimension":  {Name: "a", DataType: "float32", Native: space.M25, Dims: []Dim{{Name: "x", Size: 2}}},
+		"bad chunk":      {Name: "a", DataType: "float32", Native: space.M25, SpatialChunk: 300},
+		"bad zone":       {Name: "a", DataType: "float32", Native: space.M25, Zones: []space.Zone{70}},
+		"same variables": {Name: "a", DataType: "float32", Native: space.M25, Extra: []Variable{{Name: "a", DataType: "float32"}}},
+		"bad aggregate":  {Name: "a", DataType: "float32", Native: space.M25, Aggregate: "median"},
+	} {
+		if err := db.CreateLayer(ctx, l); !errors.Is(err, ErrInvalidLayer) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// checkSurface reads every zone's window of a box and checks each cell: a value
+// to the storage step where the source was in the box and the zone holds the
+// cell, no data elsewhere.
+func checkSurface(t *testing.T, db *DB, name string, box space.Box, want []space.Zone) {
+	t.Helper()
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	east := box.East
+	if box.West > box.East {
+		east += 360
+	}
+	inBox := func(lon, lat float64) bool {
+		return lat >= box.South && lat <= box.North && box.West+math.Mod(lon-box.West+720, 360) <= east
+	}
+	for _, z := range want {
+		var w space.Window
+		for _, c := range space.Cover(box, space.M25) {
+			if c.Zone == z {
+				w = c
+			}
+		}
+		if w.Rows == 0 {
+			t.Errorf("%s: zone %s isn't covered", name, z)
+			continue
+		}
+		p, err := r.ReadWindow(ctx, "surface", w, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vals := p.Float64s()
+		g := w.Grid()
+		have := 0
+		for row := range g.Rows {
+			for col := range g.Cols {
+				x, y := g.Centre(row, col)
+				lon, lat, err := g.CRS.Inverse(x, y)
+				if err != nil {
+					t.Fatal(err)
+				}
+				v := vals[row*g.Cols+col]
+				held := z.Holds(lon, lat)
+				switch {
+				case inBox(lon, lat) && held:
+					if math.Abs(v-surface(lon, lat)) > 0.0051 {
+						t.Fatalf("%s zone %s at %g, %g: %g, want %g", name, z, lon, lat, v, surface(lon, lat))
+					}
+					have++
+				case !math.IsNaN(v) && !nearEdge(z, lon, lat):
+					t.Fatalf("%s zone %s at %g, %g: %g, want no data (in box %v, held %v)", name, z, lon, lat, v, inBox(lon, lat), held)
+				}
+			}
+		}
+		if have == 0 {
+			t.Errorf("%s: zone %s holds no cells of the box", name, z)
+		}
+	}
+}
+
+// nearEdge allows for the mesh behind the hold test: cells within 0.1% of a cell
+// of the edge of what a zone holds can fall either way.
+func nearEdge(z space.Zone, lon, lat float64) bool {
+	d := 0.025 / space.ParallelRadius(lat) * 180 / math.Pi
+	return z.Holds(lon+d, lat) != z.Holds(lon-d, lat) || z.Holds(lon, lat+0.0000003) != z.Holds(lon, lat-0.0000003)
+}
+
+// The acceptance test: patches across every kind of boundary, each one commit.
+func TestSeams(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		box  space.Box
+		want []space.Zone
+	}{
+		{"32|33 at 60°N", space.Box{West: 11.95, South: 59.98, East: 12.05, North: 60.02}, []space.Zone{32, 33}},
+		{"past the overlap", space.Box{West: 11.85, South: 59.99, East: 12.15, North: 60.01}, []space.Zone{32, 33}},
+		{"the antimeridian", space.Box{West: 179.95, South: 10, East: -179.95, North: 10.05}, []space.Zone{1, 60}},
+		{"the equator", space.Box{West: 14.95, South: -0.03, East: 15.05, North: 0.03}, []space.Zone{33}},
+		{"84°N", space.Box{West: 9.9, South: 83.98, East: 10.1, North: 84.02}, []space.Zone{32, space.UPSNorth}},
+		{"80°S", space.Box{West: 9.9, South: -80.02, East: 10.1, North: -79.98}, []space.Zone{32, space.UPSSouth}},
+		{"the north pole", space.Box{West: -180, South: 89.98, East: 180, North: 90}, []space.Zone{space.UPSNorth}},
+		{"the south pole", space.Box{West: -180, South: -90, East: 180, North: -89.98}, []space.Zone{space.UPSSouth}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := newDB(t)
+			if err := db.CreateLayer(ctx, elevation); err != nil {
+				t.Fatal(err)
+			}
+			before := commits(t, db)
+			res, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, Patch{Layer: "surface", Source: source.Func{Box: c.box, At: always}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := commits(t, db); got != before+1 {
+				t.Errorf("%d commits", got-before)
+			}
+			for _, z := range c.want {
+				if res.Chunks[z] == 0 {
+					t.Errorf("zone %s got no chunks: %v", z, res.Chunks)
+				}
+			}
+			if len(res.Chunks) != len(c.want) {
+				t.Errorf("chunks in zones %v", res.Chunks)
+			}
+			checkSurface(t, db, c.name, c.box, c.want)
+		})
+	}
+}
+
+func commits(t *testing.T, db *DB) int {
+	t.Helper()
+	n := 0
+	for _, err := range db.repo.Ancestry(ctx, icechunk.AtBranch(db.Branch)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	return n
+}
+
+// countingStore counts what an update reads and writes in chunks/.
+type countingStore struct {
+	*storage.Memory
+	reads, writes atomic.Int64
+	readBytes     atomic.Int64
+	writeBytes    atomic.Int64
+}
+
+func (c *countingStore) Get(ctx context.Context, key string, o *storage.GetOptions) ([]byte, error) {
+	b, err := c.Memory.Get(ctx, key, o)
+	if err == nil && strings.HasPrefix(key, "chunks/") {
+		c.reads.Add(1)
+		c.readBytes.Add(int64(len(b)))
+	}
+	return b, err
+}
+
+func (c *countingStore) Put(ctx context.Context, key string, data []byte, o *storage.PutOptions) (string, error) {
+	if strings.HasPrefix(key, "chunks/") {
+		c.writes.Add(1)
+		c.writeBytes.Add(int64(len(data)))
+	}
+	return c.Memory.Put(ctx, key, data, o)
+}
+
+// A one-cell update reads one chunk and writes one chunk, however large the
+// layer: this is what shards would break.
+func TestUpdateBudget(t *testing.T) {
+	st := &countingStore{Memory: storage.NewMemory(nil)}
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	// A chunk of real-looking values in zone 33.
+	box := space.Box{West: 14.9, South: 47.05, East: 15.1, North: 47.15}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: source.Func{Box: box, At: always}}); err != nil {
+		t.Fatal(err)
+	}
+	st.reads.Store(0)
+	st.writes.Store(0)
+	st.readBytes.Store(0)
+	st.writeBytes.Store(0)
+	// One cell: a box smaller than a cell at its centre.
+	cell := space.Box{West: 15.00001, South: 47.1, East: 15.00001, North: 47.1}
+	res, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: arrayCell{cell, 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Chunks[33] != 1 || len(res.Chunks) != 1 {
+		t.Errorf("chunks written: %v", res.Chunks)
+	}
+	if st.reads.Load() != 1 || st.writes.Load() != 1 {
+		t.Errorf("%d chunk reads (%d bytes), %d chunk writes (%d bytes)", st.reads.Load(), st.readBytes.Load(), st.writes.Load(), st.writeBytes.Load())
+	}
+	t.Logf("one cell: read %d bytes, wrote %d bytes of chunks", st.readBytes.Load(), st.writeBytes.Load())
+}
+
+// arrayCell answers for the single cell nearest a box's corner.
+type arrayCell struct {
+	box space.Box
+	v   float64
+}
+
+func (a arrayCell) Bounds(context.Context) (space.Box, error) { return a.box, nil }
+func (a arrayCell) Frame() space.Frame                        { return space.Frame{Horizontal: space.WGS84} }
+func (a arrayCell) Fill(_ context.Context, w space.Window, dst []float64, valid []bool) error {
+	x, y, err := w.Zone.CRS().Forward(a.box.West, a.box.South)
+	if err != nil {
+		return err
+	}
+	l := w.Layout()
+	r, c, ok := l.CellOf(x, y)
+	if !ok || r < w.Row || r >= w.Row+w.Rows || c < w.Col || c >= w.Col+w.Cols {
+		return nil
+	}
+	i := (r-w.Row)*w.Cols + (c - w.Col)
+	dst[i], valid[i] = a.v, true
+	return nil
+}
+
+// The conflict rules behind the design, on this repository's own layout.
+func TestConflictRules(t *testing.T) {
+	cell := func(row uint64) func(s *icechunk.Session) {
+		return func(s *icechunk.Session) {
+			a, err := s.OpenArray(ctx, arrayPath(33, "surface", space.M25, "surface"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			nd, _ := zarr.FromSlice([]uint64{1, 1}, []int32{1})
+			if err := a.Write(ctx, []uint64{row, 0}, nd); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	overview := func(s *icechunk.Session) {
+		a, err := s.OpenArray(ctx, arrayPath(33, "surface", space.KM1, "surface"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nd, _ := zarr.FromSlice([]uint64{1, 1}, []int32{1})
+		if err := a.Write(ctx, []uint64{0, 0}, nd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attrs := func(path string) func(s *icechunk.Session) {
+		return func(s *icechunk.Session) {
+			if err := s.SetMetadata(ctx, path, []byte(`{"zarr_format":3,"node_type":"group","attributes":{"a":1}}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	both := func(fs ...func(s *icechunk.Session)) func(s *icechunk.Session) {
+		return func(s *icechunk.Session) {
+			for _, f := range fs {
+				f(s)
+			}
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		a, b     func(s *icechunk.Session)
+		conflict bool
+	}{
+		{"different chunks of one array", cell(0), cell(5000), false},
+		{"the same chunk, different cells", cell(0), cell(1), true},
+		{"far apart, sharing an overview chunk", both(cell(0), overview), both(cell(5000), overview), true},
+		{"far apart, overviews left for later", cell(0), cell(5000), false},
+		{"group attributes against chunks under the group", attrs("/33/surface"), cell(0), false},
+		{"two edits of one group's attributes", attrs("/33/surface"), attrs("/33/surface"), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := newDB(t)
+			if err := db.CreateLayer(ctx, elevation); err != nil {
+				t.Fatal(err)
+			}
+			sa, err := db.repo.WritableSession(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sb, err := db.repo.WritableSession(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.a(sa)
+			c.b(sb)
+			if _, err := sa.Commit(ctx, "a", &icechunk.CommitOptions{Rebase: true}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = sb.Commit(ctx, "b", &icechunk.CommitOptions{Rebase: true})
+			if got := errors.Is(err, icechunk.ErrConflict); got != c.conflict {
+				t.Errorf("conflict %v, want %v: %v", got, c.conflict, err)
+			}
+		})
+	}
+}
+
+// Writers on one chunk all land: a conflict re-runs the update from the new tip.
+func TestConcurrentUpdatesLoseNothing(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	var cells []space.Box
+	for i := range 8 {
+		lon := 15 + float64(i)*0.002 // all in one 25 km chunk
+		cells = append(cells, space.Box{West: lon, South: 47.1, East: lon, North: 47.1})
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(cells))
+	for i, c := range cells {
+		wg.Go(func() {
+			_, errs[i] = db.Update(ctx, nil, Patch{Layer: "surface", Source: arrayCell{c, float64(i + 1)}})
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := space.Layout{Zone: 33, Level: space.M25}
+	for i, c := range cells {
+		x, y, _ := space.Zone(33).CRS().Forward(c.West, c.South)
+		row, col, _ := l.CellOf(x, y)
+		p, err := r.ReadWindow(ctx, "surface", space.Window{Zone: 33, Level: space.M25, Row: row, Col: col, Rows: 1, Cols: 1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v := p.Float64s()[0]; v != float64(i+1) {
+			t.Errorf("cell %d: %g", i, v)
+		}
+	}
+}
+
+func TestMergeAndErase(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 15, South: 47, East: 15.01, North: 47.01}
+	constant := func(v float64) source.Func {
+		return source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return v, true }}
+	}
+	read := func() []float64 {
+		r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps, err := r.Read(ctx, "surface", box, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ps[0].Float64s()
+	}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: constant(10)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: constant(4), Merge: func(old, new float64) float64 { return max(old, new) }}); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, v := range read() {
+		if !math.IsNaN(v) {
+			found = true
+			if v != 10 {
+				t.Fatalf("max merge: %g", v)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("nothing written")
+	}
+	// A source without an answer leaves cells alone.
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return 0, false }}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: constant(math.NaN())}); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range read() {
+		if !math.IsNaN(v) {
+			t.Fatalf("after erasing: %g", v)
+		}
+	}
+	// With every cell erased, the chunk is gone.
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, err := range s.ChunkRefs(ctx, arrayPath(33, "surface", space.M25, "surface")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if n != 0 {
+		t.Errorf("%d chunks left", n)
+	}
+}
+
+// Erasing where nothing is stored isn't an error, and commits nothing.
+func TestEraseNothing(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	before := commits(t, db)
+	erase := source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: func(lon, lat float64) (float64, bool) { return math.NaN(), true }}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: erase}); err != nil {
+		t.Fatal(err)
+	}
+	if got := commits(t, db); got != before && got != before+1 {
+		t.Errorf("%d commits", got-before)
+	}
+}
+
+func TestJobRunsOnce(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	src := source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: func(lon, lat float64) (float64, bool) { return 3, true }}
+	add := func(old, new float64) float64 {
+		if math.IsNaN(old) {
+			return new
+		}
+		return old + new
+	}
+	first, err := db.Update(ctx, &UpdateOptions{Job: "job-1"}, Patch{Layer: "surface", Source: src, Merge: add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := commits(t, db)
+	again, err := db.Update(ctx, &UpdateOptions{Job: "job-1"}, Patch{Layer: "surface", Source: src, Merge: add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.AlreadyApplied || again.Snapshot != first.Snapshot || commits(t, db) != before {
+		t.Errorf("second run: %+v, first %v", again, first.Snapshot)
+	}
+}
+
+func TestFrames(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, Layer{Name: "dem", DataType: "float32", Native: space.M25, VerticalDatum: "EGM2008"}); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 15, South: 47, East: 15.01, North: 47.01}
+	wgs := source.Func{Box: box, At: always, Vertical: "EGM2008"}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "dem", Source: wgs}); err != nil {
+		t.Errorf("the layer's own frame: %v", err)
+	}
+	wrongDatum := source.Func{Box: box, At: always, Vertical: "NAVD88"}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "dem", Source: wrongDatum}); !errors.Is(err, ErrFrame) {
+		t.Errorf("another vertical datum: %v", err)
+	}
+	nad83, err := geozarr.CRSFromCode("EPSG:26910") // NAD83 / UTM zone 10N
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, _ := zarr.FromSlice([]uint64{2, 2}, []float32{1, 2, 3, 4})
+	arr := &source.Array{Values: vals, CRS: nad83, Transform: geozarr.Affine{25, 0, 500000, 0, -25, 5000000}}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "dem", Source: arr}); !errors.Is(err, ErrFrame) {
+		t.Errorf("NAD83 in UTM: %v", err)
+	}
+	res, err := db.Update(ctx, nil, Patch{Layer: "dem", Source: arr, AssumeFrame: "pre-transformed with PDAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for si, err := range db.repo.Ancestry(ctx, icechunk.AtBranch("main")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if si.ID == res.Snapshot {
+			got, ok := si.Metadata[assumedKey].([]any)
+			found = ok && len(got) == 1 && got[0] == "pre-transformed with PDAL"
+			if !found {
+				t.Errorf("metadata: %v", si.Metadata)
+			}
+		}
+	}
+	if !found {
+		t.Error("the commit doesn't record the reason")
+	}
+}
+
+func TestMetadataLimit(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	big := map[string]any{"ingest_plan": strings.Repeat("x", 5000)}
+	src := source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: always}
+	if _, err := db.Update(ctx, &UpdateOptions{Metadata: big}, Patch{Layer: "surface", Source: src}); !errors.Is(err, ErrMetadata) {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestZoneList(t *testing.T) {
+	db := newDB(t)
+	l := elevation
+	l.Zones = []space.Zone{33}
+	if err := db.CreateLayer(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	inside := source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: always}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: inside}); err != nil {
+		t.Error(err)
+	}
+	// By the zone edge the overlap belongs to zone 32 too, which the layer doesn't list.
+	edge := source.Func{Box: space.Box{West: 12.001, South: 47, East: 12.002, North: 47.001}, At: always}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: edge}); !errors.Is(err, ErrZone) {
+		t.Errorf("by the zone edge: %v", err)
+	}
+}
+
+// A layer over time: a patch fills one time step and leaves the others alone.
+func TestLeadingDimension(t *testing.T) {
+	for _, chunk := range []uint64{1, 2} {
+		db := newDB(t)
+		if err := db.CreateLayer(ctx, Layer{
+			Name: "agb", DataType: "int16", Fill: int16(-9999), ScaleFactor: 0.1, Native: space.M100, SpatialChunk: 250,
+			Dims: []Dim{{Name: "time", Size: 4, Chunk: chunk}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		box := space.Box{West: 15, South: 47, East: 15.02, North: 47.02}
+		for _, tm := range []uint64{1, 3} {
+			v := float64(tm) * 10
+			src := source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return v, true }}
+			if _, err := db.Update(ctx, nil, Patch{Layer: "agb", At: []uint64{tm}, Source: src}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.Update(ctx, nil, Patch{Layer: "agb", Source: source.Func{Box: box, At: always}}); !errors.Is(err, ErrNoLayer) {
+			t.Errorf("no time index: %v", err)
+		}
+		if _, err := db.Update(ctx, nil, Patch{Layer: "agb", At: []uint64{4}, Source: source.Func{Box: box, At: always}}); !errors.Is(err, ErrNoLayer) {
+			t.Errorf("past the end: %v", err)
+		}
+		r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for tm, want := range []float64{math.NaN(), 10, math.NaN(), 30} {
+			ps, err := r.Read(ctx, "agb", box, 0, &ReadOptions{At: []uint64{uint64(tm)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ps) != 1 {
+				t.Fatalf("%d pieces", len(ps))
+			}
+			seen := false
+			for _, v := range ps[0].Float64s() {
+				if math.IsNaN(want) && !math.IsNaN(v) {
+					t.Fatalf("chunk %d time %d: %g", chunk, tm, v)
+				}
+				if !math.IsNaN(want) && !math.IsNaN(v) {
+					seen = true
+					if v != want {
+						t.Fatalf("chunk %d time %d: %g, want %g", chunk, tm, v, want)
+					}
+				}
+			}
+			if !math.IsNaN(want) && !seen {
+				t.Errorf("chunk %d time %d: no values", chunk, tm)
+			}
+		}
+	}
+}
+
+func TestExtraVariable(t *testing.T) {
+	db := newDB(t)
+	l := elevation
+	l.Extra = []Variable{{Name: "count", DataType: "uint8", Fill: uint8(0), Aggregate: Sum}}
+	if err := db.CreateLayer(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 15, South: 47, East: 15.01, North: 47.01}
+	res, err := db.Update(ctx, &UpdateOptions{Message: "a DEM and its counts"},
+		Patch{Layer: "surface", Source: source.Func{Box: box, At: always}},
+		Patch{Layer: "surface", Variable: "count", Source: source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return 3, true }}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Chunks[33] != 2 {
+		t.Errorf("chunks %v", res.Chunks)
+	}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Variable: "count", Source: source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return 300, true }}}); !errors.Is(err, ErrRange) {
+		t.Errorf("300 in a uint8: %v", err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := r.Read(ctx, "surface", box, 0, &ReadOptions{Variable: "count"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, v := range ps[0].Float64s() {
+		if v == 3 {
+			n++
+		}
+	}
+	if n == 0 {
+		t.Error("no counts")
+	}
+}
+
+func TestRead(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	wide := space.Box{West: 11.8, South: 59.97, East: 12.2, North: 60.03}
+	if _, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, Patch{Layer: "surface", Source: source.Func{Box: wide, At: always}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Up to 10 km, across the edge: one piece, from one zone.
+	dlon := 9000 / space.ParallelRadius(60) * 180 / math.Pi
+	small := space.Box{West: 12 - dlon/2, South: 59.98, East: 12 + dlon/2, North: 60.02}
+	ps, err := r.Read(ctx, "surface", small, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 1 {
+		t.Errorf("%d pieces for a box under 10 km", len(ps))
+	}
+	checkPieces(t, ps)
+	// Wider: one piece per zone, with no gap between them.
+	ps, err = r.Read(ctx, "surface", wide, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 2 || ps[0].Window.Zone != 32 || ps[1].Window.Zone != 33 {
+		t.Errorf("pieces %v", ps)
+	}
+	checkPieces(t, ps)
+	// Bad requests.
+	if _, err := r.Read(ctx, "nothing", small, 0, nil); !errors.Is(err, ErrNoLayer) {
+		t.Errorf("no layer: %v", err)
+	}
+	if _, err := r.Read(ctx, "surface", small, space.M10, nil); !errors.Is(err, ErrNoLayer) {
+		t.Errorf("a level finer than native: %v", err)
+	}
+	if _, err := r.Read(ctx, "surface", small, 0, &ReadOptions{MaxCells: 10}); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("over the limit: %v", err)
+	}
+}
+
+func checkPieces(t *testing.T, ps []*Piece) {
+	t.Helper()
+	for _, p := range ps {
+		vals := p.Float64s()
+		g := p.Window.Grid()
+		n := 0
+		for row := range g.Rows {
+			for col := range g.Cols {
+				v := vals[row*g.Cols+col]
+				if math.IsNaN(v) {
+					continue
+				}
+				n++
+				x, y := g.Centre(row, col)
+				lon, lat, err := g.CRS.Inverse(x, y)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if math.Abs(v-surface(lon, lat)) > 0.0051 {
+					t.Fatalf("zone %s at %g, %g: %g, want %g", p.Window.Zone, lon, lat, v, surface(lon, lat))
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("zone %s piece holds no values", p.Window.Zone)
+		}
+	}
+}
+
+// A target grid across a zone edge has no seam: no holes, and values within
+// what bilinear interpolation of this surface allows.
+func TestMosaic(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 11.9, South: 59.95, East: 12.1, North: 60.05}
+	if _, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, Patch{Layer: "surface", Source: source.Func{Box: box, At: always}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y, err := space.Zone(32).CRS().Forward(12, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 200
+	for _, target := range []space.Grid{
+		{CRS: space.Zone(32).CRS(), Transform: geozarr.Affine{50, 0, x - size*25, 0, -50, y + size*25}, Rows: size, Cols: size},
+		{CRS: space.LonLatCRS(), Transform: geozarr.Affine{0.0008, 0, 11.92, 0, -0.0004, 60.04}, Rows: size, Cols: size},
+	} {
+		vals, err := r.Mosaic(ctx, "surface", target, &MosaicOptions{Level: space.M25})
+		if err != nil {
+			t.Fatal(err)
+		}
+		worst := 0.0
+		for row := range target.Rows {
+			for col := range target.Cols {
+				tx, ty := target.Centre(row, col)
+				lon, lat, err := target.CRS.Inverse(tx, ty)
+				if err != nil {
+					t.Fatal(err)
+				}
+				v := vals[row*target.Cols+col]
+				if math.IsNaN(v) {
+					t.Fatalf("a hole at %g, %g", lon, lat)
+				}
+				worst = max(worst, math.Abs(v-surface(lon, lat)))
+			}
+		}
+		t.Logf("worst %g m", worst)
+		if worst > 0.02 {
+			t.Errorf("worst difference %g m", worst)
+		}
+	}
+}
+
+// No seam at the other two kinds of boundary either.
+func TestMosaicAcrossTheAntimeridianAndCap(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, Layer{Name: "surface", DataType: "int32", Fill: int32(math.MinInt32), ScaleFactor: 0.01, Native: space.M100}); err != nil {
+		t.Fatal(err)
+	}
+	patches := []Patch{
+		{Layer: "surface", Source: source.Func{Box: space.Box{West: 179.85, South: 9.9, East: -179.85, North: 10.1}, At: always}},
+		{Layer: "surface", Source: source.Func{Box: space.Box{West: 9, South: 83.85, East: 11, North: 84.15}, At: always}},
+	}
+	if _, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, patches...); err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Centred on the boundary, each in a CRS of one side.
+	x1, y1, err := space.Zone(60).CRS().Forward(180, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x2, y2, err := space.UPSNorth.CRS().Forward(10, 84)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 100
+	for name, target := range map[string]space.Grid{
+		"the antimeridian": {CRS: space.Zone(60).CRS(), Transform: geozarr.Affine{100, 0, x1 - size*50, 0, -100, y1 + size*50}, Rows: size, Cols: size},
+		"84°N":             {CRS: space.UPSNorth.CRS(), Transform: geozarr.Affine{100, 0, x2 - size*50, 0, -100, y2 + size*50}, Rows: size, Cols: size},
+	} {
+		vals, err := r.Mosaic(ctx, "surface", target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		worst := 0.0
+		for row := range target.Rows {
+			for col := range target.Cols {
+				tx, ty := target.Centre(row, col)
+				lon, lat, err := target.CRS.Inverse(tx, ty)
+				if err != nil {
+					t.Fatal(err)
+				}
+				v := vals[row*target.Cols+col]
+				if math.IsNaN(v) {
+					t.Fatalf("%s: a hole at %g, %g", name, lon, lat)
+				}
+				worst = max(worst, math.Abs(v-surface(lon, lat)))
+			}
+		}
+		t.Logf("%s: worst %g m", name, worst)
+		if worst > 0.02 {
+			t.Errorf("%s: worst difference %g m", name, worst)
+		}
+	}
+}
+
+// Physical values round-trip through packing, with the codec's edge cases.
+func TestCodecTypes(t *testing.T) {
+	box := space.Box{West: 15, South: 47, East: 15.01, North: 47.01}
+	for _, c := range []struct {
+		dtype  string
+		fill   any
+		scale  float64
+		offset float64
+		value  float64
+	}{
+		{"int8", int8(-128), 0, 0, -127},
+		{"int16", int16(-9999), 0.1, 0, 123.4},
+		{"int32", int32(math.MinInt32), 0.01, 0, -10898.17},
+		{"int64", int64(-1), 0, 0, 1 << 40},
+		{"uint8", uint8(255), 0, 0, 254},
+		{"uint16", uint16(0), 0.5, 100, 350},
+		{"uint32", uint32(0), 0, 0, 4e9},
+		{"uint64", uint64(0), 0, 0, 1 << 50},
+		{"float32", nil, 0, 0, 1234.5},
+		{"float32", float32(-9999), 0, 0, 1234.5},
+		{"float64", nil, 0, 0, 0.1},
+		{"float64", float64(-1e30), 2, 1, 0.1},
+	} {
+		db := newDB(t)
+		if err := db.CreateLayer(ctx, Layer{Name: "v", DataType: c.dtype, Fill: c.fill, ScaleFactor: c.scale, AddOffset: c.offset, Native: space.KM1}); err != nil {
+			t.Fatalf("%s: %v", c.dtype, err)
+		}
+		src := source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return c.value, true }}
+		if _, err := db.Update(ctx, nil, Patch{Layer: "v", Source: src}); err != nil {
+			t.Fatalf("%s: %v", c.dtype, err)
+		}
+		r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps, err := r.Read(ctx, "v", box, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, v := range ps[0].Float64s() {
+			if !math.IsNaN(v) {
+				n++
+				if math.Abs(v-c.value) > 1e-9*max(math.Abs(c.value), 1) {
+					t.Errorf("%s: read %g, wrote %g", c.dtype, v, c.value)
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("%s: no values", c.dtype)
+		}
+	}
+}
+
+// A raster through geozarr-go: a lat/lon Zarr dataset, as CTrees and the exporter
+// read one, across a zone edge.
+func TestRasterSource(t *testing.T) {
+	const d = 0.002
+	const rows, cols = 100, 200
+	lons := make([]float64, cols)
+	lats := make([]float64, rows)
+	vals := make([]float32, rows*cols)
+	for c := range lons {
+		lons[c] = 11.8 + (float64(c)+0.5)*d
+	}
+	for r := range lats {
+		lats[r] = 60.1 - (float64(r)+0.5)*d
+		for c := range lons {
+			vals[r*cols+c] = float32(surface(lons[c], lats[r]))
+		}
+	}
+	xs, _ := zarr.FromSlice([]uint64{cols}, lons)
+	ys, _ := zarr.FromSlice([]uint64{rows}, lats)
+	vs, _ := zarr.FromSlice([]uint64{rows, cols}, vals)
+	spec := &geozarr.DatasetSpec{Variables: []*geozarr.VariableSpec{
+		{Name: "x", Dims: []string{"x"}, Data: &geozarr.Data{Values: xs}},
+		{Name: "y", Dims: []string{"y"}, Data: &geozarr.Data{Values: ys}},
+		{Name: "dem", Dims: []string{"y", "x"}, Data: &geozarr.Data{Values: vs}},
+	}}
+	if err := spec.WriteCRS(space.LonLatCRS(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// The source sits in its own Icechunk repository, read as icechunksrc reads one.
+	srcRepo, err := icechunk.Create(ctx, storage.NewMemory(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := srcRepo.WritableSession(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := icechunksrc.Write(ctx, w, "", spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(ctx, "source", nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := srcRepo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, err := icechunksrc.Open(ctx, s, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := source.NewRaster(ctx, ds, "dem", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, Layer{Name: "surface", DataType: "float32", Native: space.M100}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Chunks[32] == 0 || res.Chunks[33] == 0 {
+		t.Errorf("chunks %v", res.Chunks)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 11.9, South: 59.95, East: 12.1, North: 60.05}
+	ps, err := r.Read(ctx, "surface", box, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 2 {
+		t.Fatalf("%d pieces", len(ps))
+	}
+	for _, p := range ps {
+		vals := p.Float64s()
+		g := p.Window.Grid()
+		n := 0
+		for row := range g.Rows {
+			for col := range g.Cols {
+				v := vals[row*g.Cols+col]
+				if math.IsNaN(v) {
+					continue
+				}
+				n++
+				x, y := g.Centre(row, col)
+				lon, lat, _ := g.CRS.Inverse(x, y)
+				if math.Abs(v-surface(lon, lat)) > 0.01 {
+					t.Fatalf("zone %s at %g, %g: %g, want %g", p.Window.Zone, lon, lat, v, surface(lon, lat))
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("zone %s has no values", p.Window.Zone)
+		}
+	}
+}

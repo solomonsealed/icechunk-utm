@@ -1,0 +1,154 @@
+# icechunk-utm
+
+A Go library that makes the whole world one grid you can read and update. A
+raster or a function lands anywhere on Earth on a fixed metric grid in the right
+UTM or UPS zones, as one atomic [Icechunk](https://icechunk.io) commit.
+
+Every zone stays an ordinary Zarr v3 hierarchy in its own projected CRS. Scale error
+stays near 0.1%, and xarray and rioxarray read a zone without custom code. It is
+pure Go with no cgo, and it builds for WebAssembly.
+
+It sits on [icechunk-go](https://github.com/solomonsealed/icechunk-go),
+[zarr-go](https://github.com/solomonsealed/zarr-go) and
+[geozarr-go](https://github.com/solomonsealed/geozarr-go). The grid is described in
+[SPEC.md](SPEC.md). It comes from `utm`, a Rust build of the same idea that isn't
+public yet.
+
+**Status:** the core works and is tested: the grid, updates, reads, mosaics, kernels
+and overviews. There is no CLI, COG or point-cloud source, COG export or Worker
+service yet. See [Not here yet](#not-here-yet).
+
+## Quick start
+
+```sh
+go get github.com/solomonsealed/icechunk-utm
+```
+
+The root package is `utmdb`, so name it on import:
+
+```go
+import (
+	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/storage"
+	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/source"
+	"github.com/solomonsealed/icechunk-utm/space"
+)
+```
+
+```go
+db, err := utmdb.Create(ctx, storage.NewLocal("./world"), nil)
+
+// A layer is one commit, holding every node it will need.
+err = db.CreateLayer(ctx, utmdb.Layer{
+	Name: "elevation", DataType: "int32", Fill: int32(math.MinInt32), ScaleFactor: 0.01,
+	Units: "m", Native: space.M25, VerticalDatum: "EGM2008",
+})
+
+// Any variable geozarr-go can open: Zarr or Icechunk, in any CRS it knows.
+src, err := source.NewRaster(ctx, ds, "dem", &source.RasterOptions{
+	Frame: &space.Frame{Horizontal: space.WGS84, Vertical: "EGM2008"},
+})
+
+// An update is one commit, across however many zones it touches.
+res, err := db.Update(ctx, &utmdb.UpdateOptions{Job: "2026-11-02-a"}, utmdb.Patch{Layer: "elevation", Source: src})
+
+// Overviews catch up in their own commit, rebuilding only what changed.
+_, err = db.RebuildOverviews(ctx, "elevation", nil)
+
+// Reads pin a branch, tag or snapshot.
+r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+pieces, err := r.Read(ctx, "elevation", box, space.M25, nil) // one piece for any box up to 10 km
+values, err := r.Mosaic(ctx, "elevation", target, nil)       // warped onto your grid, with no seam
+```
+
+From Python, a zone is a dataset:
+
+```python
+ds = xr.open_zarr(session.store, group="34/elevation/25m", consolidated=False)
+ds.elevation.rio.crs                  # EPSG:32634
+ds.elevation.rio.clip_box(x0, y0, x1, y1)
+```
+
+There are no coordinate arrays, so `sel` on `x` and `y` doesn't work: use
+`rio.clip_box` or `isel`. Standard readers see one zone at a time. Only this library
+is seamless across zones.
+
+## Packages
+
+| Package | Contents |
+| --- | --- |
+| `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
+| `space` | The grid as maths: zones, ladder, layouts, windows, `Cover`, `Fit`, overlap, cell area, convergence, meshes |
+| `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
+| `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
+| `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
+| `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
+
+## What an update does
+
+1. It checks the source's frame and vertical datum against the layer's. A source in
+   another frame is refused unless `Patch.AssumeFrame` gives the reason.
+2. It finds every zone holding part of the source's bounds, overlap included.
+3. It fills one chunk at a time, sampling the source once per zone. A chunk the
+   source replaces whole needs no read. Valid cells overwrite stored ones, or go
+   through `Patch.Merge`. A cell the source has no answer for keeps its value, and a
+   NaN answer erases it.
+4. It commits once. A patch across a boundary appears in both zones or in neither. A
+   conflict means another commit wrote the same chunk, so the update re-runs from the
+   new tip.
+
+Changing one cell reads one chunk and writes one chunk, and a test holds it to that.
+
+## What it costs
+
+Measured in Node on an Apple M1, with objects in memory, a 64 MiB Go memory limit and
+one chunk at a time, as the [exporter](https://github.com/solomonsealed/icechunk-go-example)'s
+consumer runs. These are not Worker measurements: JS overhead isn't included, and a
+Worker's CPU differs.
+
+| Layers | Nodes | A 1 km² patch and commit | Go memory |
+| --- | --- | --- | --- |
+| 1 | 747 | 0.3–0.8 s | 98 MB |
+| 3 | 2,113 | 0.6–1.2 s | 108 MB |
+
+The figures include a rebuild of overviews and use noisy test terrain, which zstd
+finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
+
+## Not here yet
+
+| Missing | Why | What it needs |
+| --- | --- | --- |
+| COG and point-cloud sources, COG export | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
+| A CLI | Not part of the core | |
+| The Worker update service | It deploys resources | A queue consumer copying the exporter's, 429 handling in icechunk-go |
+| Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
+| Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
+| Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
+
+Other things to know:
+
+- `RebuildOverviews` finds changes by comparing chunk references, which costs nothing
+  for arrays no commit touched, and memory in proportion to the chunks of those that
+  were. icechunk-go exposing its transaction logs would make it cheaper.
+- A rebuild from nothing doesn't clear overview cells whose fine chunks were deleted.
+  Rebuilds that follow an earlier one do.
+- `warp` holds the raster cells a chunk needs in memory, up to a limit it enforces. A
+  source much finer than the layer, or a fine lat/lon grid under a polar window, hits
+  the limit and fails rather than running out of memory.
+- A variable stored as int64 or uint64 passes through float64, so values past 2^53
+  lose precision.
+- `Create` stores manifest splitting rules, `DefaultSplitting`: each manifest of an
+  array covers at most 64 × 64 chunks of `y` and `x`, so a commit rewrites only the
+  squares it touched rather than every chunk reference of the array. A grid created
+  before Create stored them has none. Give it them with
+  `db.Repository().SetManifestSplitting(ctx, utmdb.DefaultSplitting())`, then
+  `RewriteManifests` to re-split it at once.
+- Expiration and garbage collection stay with icechunk-python. They leave
+  `overwritten/` and `transactions/` in place. Pause writers while they run: upstream's
+  [issue 2524](https://github.com/earth-mover/icechunk/issues/2524) loses a rebasing
+  session's writes once expiry drops its base snapshot.
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE).
