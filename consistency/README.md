@@ -18,12 +18,11 @@ layer at 100 m, in one commit, and rebuilds overviews. Each zone samples the
 source on its own, so the overlap shows how far two independent resamplings of
 noisy 99 m data differ: median 3.7 Mg/ha, 95th percentile 25 Mg/ha.
 
-GDAL warns that it ignores each overview's `multiscales` `transform.translation`.
-This library writes `(f − 1) / 2` for a step of factor `f`, the offset between
-cell centres: 0.5 for 2 and 2 for 5. GDAL places each level by its own
-`spatial:transform` instead, so the levels still line up. The convention's
-README shows both 0.5 and 0 for a factor of 2 without defining the units, and
-geozarr-go's `BuildPyramid` writes 0.
+The GDAL test fails on any warning GDAL prints. Each `multiscales` level has a
+`transform.translation` of 0, as geozarr-go's `BuildPyramid` writes it: GDAL
+ignores any other value, with a warning, and places each level by its own
+`spatial:transform`. The convention's README shows both 0.5 and 0 for a factor
+of 2 without defining the units.
 
 ## Running
 

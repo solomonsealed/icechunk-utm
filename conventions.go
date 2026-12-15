@@ -76,7 +76,9 @@ func pyramidAttrs(z space.Zone, levels []space.Level, method string) (map[string
 		if i > 0 {
 			f := lv.Cell() / levels[i-1].Cell()
 			e.Set("derived_from", levels[i-1].String())
-			e.Set("transform", geozarr.NewAttrs("scale", []any{f, f}, "translation", []any{(f - 1) / 2, (f - 1) / 2}))
+			// Each level's spatial:transform places it. The translation is 0, as
+			// geozarr-go writes it: GDAL ignores any other value, with a warning.
+			e.Set("transform", geozarr.NewAttrs("scale", []any{f, f}, "translation", []any{0.0, 0.0}))
 		}
 		e.Set("spatial:transform", transformAttr(l))
 		e.Set("spatial:shape", []any{int64(rows), int64(cols)})
