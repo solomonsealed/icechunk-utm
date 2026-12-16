@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/solomonsealed/geozarr-go v0.0.0-20261026043112-2e9013828282
-	github.com/solomonsealed/icechunk-go v0.0.0-20261215011201-9600a1f3ff87
+	github.com/solomonsealed/icechunk-go v0.0.0-20261215222339-7e69566ec97d
 	github.com/solomonsealed/zarr-go v0.0.0-20261031053404-f45e6850e792
 )
 

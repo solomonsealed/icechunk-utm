@@ -1089,3 +1089,41 @@ func TestRasterSource(t *testing.T) {
 		}
 	}
 }
+
+// throttledStore turns away the next n writes of the repo info file, as a
+// storage does once R2's 429s outlast its retries.
+type throttledStore struct {
+	*storage.Memory
+	n atomic.Int32
+}
+
+func (s *throttledStore) Put(ctx context.Context, key string, data []byte, o *storage.PutOptions) (string, error) {
+	if key == "repo" && s.n.Add(-1) >= 0 {
+		return "", fmt.Errorf("PUT repo: status 429 (%w)", storage.ErrThrottled)
+	}
+	return s.Memory.Put(ctx, key, data, o)
+}
+
+// An update whose commit the store throttles past its retries fails at once
+// with storage.ErrThrottled and commits nothing, so a queue can run the same
+// job again later, and that run applies it.
+func TestThrottledUpdate(t *testing.T) {
+	st := &throttledStore{Memory: storage.NewMemory(nil)}
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	before := commits(t, db)
+	patch := Patch{Layer: "surface", Source: source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: always}}
+	st.n.Store(1)
+	if _, err := db.Update(ctx, &UpdateOptions{Job: "job-1"}, patch); !errors.Is(err, storage.ErrThrottled) || commits(t, db) != before {
+		t.Fatalf("throttled: %v with %d commits, want ErrThrottled with %d", err, commits(t, db), before)
+	}
+	res, err := db.Update(ctx, &UpdateOptions{Job: "job-1"}, patch)
+	if err != nil || res.AlreadyApplied || commits(t, db) != before+1 {
+		t.Errorf("run again: %+v, %v with %d commits", res, err, commits(t, db))
+	}
+}
