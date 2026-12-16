@@ -1,0 +1,335 @@
+package job
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	geozarr "github.com/solomonsealed/geozarr-go"
+	"github.com/solomonsealed/geozarr-go/icechunksrc"
+	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/storage"
+	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/space"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+var ctx = context.Background()
+
+func parse(t *testing.T, s string) *Job {
+	t.Helper()
+	var j Job
+	if err := json.Unmarshal([]byte(s), &j); err != nil {
+		t.Fatal(err)
+	}
+	return &j
+}
+
+const layerJob = `{"id": "layer-1", "layer": {"name": "surface", "data_type": "float32", "native": "25m"}}`
+
+// A box across 32|33 at 47°N, a few chunks in each zone.
+const seamBox = `[11.95, 47.05, 12.05, 47.1]`
+
+func TestValidate(t *testing.T) {
+	ok := []string{
+		layerJob,
+		`{"id": "a.b_c-1", "layer": {"name": "t", "data_type": "int16", "fill": -32768, "native": "100m", "zones": ["32", "upsn"]}}`,
+		`{"id": "u", "update": {"layer": "surface", "merge": "add", "source": {"plane": {"box": ` + seamBox + `, "value": 1}}}}`,
+		`{"id": "u", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "p", "variable": "dem", "kernel": "mode"}}}}`,
+	}
+	for _, s := range ok {
+		if err := parse(t, s).Validate(); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+	bad := map[string]string{
+		`{"id": "", "layer": {"name": "s", "data_type": "float32", "native": "25m"}}`:    "id",
+		`{"id": "a/b", "layer": {"name": "s", "data_type": "float32", "native": "25m"}}`: "id",
+		`{"id": "..", "layer": {"name": "s", "data_type": "float32", "native": "25m"}}`:  "id",
+		`{"id": "x"}`: "exactly one of layer and update",
+		`{"id": "x", "layer": {"name": "s", "data_type": "float32", "native": "3m"}}`:                                        "layer",
+		`{"id": "x", "layer": {"name": "s", "data_type": "float32", "native": "25m", "zones": ["99"]}}`:                      "layer",
+		`{"id": "x", "layer": {"name": "s", "data_type": "int8", "fill": 300, "native": "25m"}}`:                             "fill",
+		`{"id": "x", "update": {"source": {"plane": {"box": [0, 0, 1, 1]}}}}`:                                                "no layer",
+		`{"id": "x", "update": {"layer": "s", "merge": "mul", "source": {"plane": {"box": [0, 0, 1, 1]}}}}`:                  "merge",
+		`{"id": "x", "update": {"layer": "s", "source": {}}}`:                                                                "exactly one source",
+		`{"id": "x", "update": {"layer": "s", "source": {"icechunk": {"prefix": "p"}}}}`:                                     "prefix and a variable",
+		`{"id": "x", "update": {"layer": "s", "source": {"icechunk": {"prefix": "p", "variable": "v", "kernel": "cubic"}}}}`: "kernel",
+	}
+	for s, want := range bad {
+		err := parse(t, s).Validate()
+		if !errors.Is(err, ErrInvalid) || !Permanent(err) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want ErrInvalid about %s", s, err, want)
+		}
+	}
+}
+
+func newRunner(st storage.Storage) *Runner {
+	return &Runner{Grid: st, MaxChunks: 100, Service: "test"}
+}
+
+// value reads the stored value of the cell holding a point.
+func value(t *testing.T, st storage.Storage, lon, lat float64) float64 {
+	t.Helper()
+	db, err := utmdb.Open(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := rd.Read(ctx, "surface", space.Box{West: lon, South: lat, East: lon, North: lat}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 1 || len(ps[0].Float64s()) != 1 {
+		t.Fatalf("%d pieces for a point", len(ps))
+	}
+	return ps[0].Float64s()[0]
+}
+
+// A layer job creates the grid and the layer, and does nothing delivered
+// again. An update needs the grid first.
+func TestLayerJob(t *testing.T) {
+	st := storage.NewMemory(nil)
+	r := newRunner(st)
+	upd := parse(t, `{"id": "early", "update": {"layer": "surface", "source": {"plane": {"box": `+seamBox+`, "value": 1}}}}`)
+	if _, err := r.Run(ctx, upd); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "no grid") {
+		t.Errorf("update before the grid: %v", err)
+	}
+	out, err := r.Run(ctx, parse(t, layerJob))
+	if err != nil || out.AlreadyApplied {
+		t.Fatalf("layer: %+v, %v", out, err)
+	}
+	again, err := newRunner(st).Run(ctx, parse(t, layerJob))
+	if err != nil || !again.AlreadyApplied {
+		t.Errorf("layer again: %+v, %v", again, err)
+	}
+}
+
+// An update across a zone edge is one commit in both zones, recording the
+// job and its source, and lands the plane's values.
+func TestUpdateJob(t *testing.T) {
+	st := storage.NewMemory(nil)
+	r := newRunner(st)
+	if _, err := r.Run(ctx, parse(t, layerJob)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Run(ctx, parse(t, `{"id": "seam-1", "update": {"layer": "surface", "source": {"plane": {"box": `+seamBox+`, "value": 100, "per_lat": 2}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Snapshot == "" || out.Chunks["32"] == 0 || out.Chunks["33"] == 0 || len(out.Chunks) != 2 {
+		t.Errorf("outcome %+v", out)
+	}
+	db, _ := utmdb.Open(ctx, st, nil)
+	for si, err := range db.Repository().Ancestry(ctx, icechunk.AtBranch("main")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if si.ID.String() != out.Snapshot || si.Metadata["utm:job"] != "seam-1" || si.Metadata["utm:source"] != "plane" || si.Metadata["utm:service"] != "test" {
+			t.Errorf("commit %s, metadata %v", si.ID, si.Metadata)
+		}
+		break
+	}
+	for _, p := range [][2]float64{{11.97, 47.07}, {12.03, 47.08}} {
+		// Within a cell of 25 m: 0.0003° of latitude, 0.0006 here.
+		if v := value(t, st, p[0], p[1]); math.Abs(v-(100+2*p[1])) > 0.001 {
+			t.Errorf("at %v: %v, want %v", p, v, 100+2*p[1])
+		}
+	}
+}
+
+// A job delivered again, as queues may, is found in the history and not
+// applied twice: with add, twice would double the values.
+func TestJobDeliveredTwice(t *testing.T) {
+	st := storage.NewMemory(nil)
+	if _, err := newRunner(st).Run(ctx, parse(t, layerJob)); err != nil {
+		t.Fatal(err)
+	}
+	add := `{"id": "add-1", "update": {"layer": "surface", "merge": "add", "source": {"plane": {"box": ` + seamBox + `, "value": 5}}}}`
+	first, err := newRunner(st).Run(ctx, parse(t, add))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new runner, as after the isolate restarted.
+	second, err := newRunner(st).Run(ctx, parse(t, add))
+	if err != nil || !second.AlreadyApplied || second.Snapshot != first.Snapshot {
+		t.Errorf("second delivery: %+v, %v; first %+v", second, err, first)
+	}
+	if v := value(t, st, 12.03, 47.08); v != 5 {
+		t.Errorf("value %v after two deliveries, want 5", v)
+	}
+	v, snap, err := newRunner(st).Cell(ctx, "surface", 12.03, 47.08)
+	if v != 5 || snap != first.Snapshot || err != nil {
+		t.Errorf("Cell: %v at %s (%v), want 5 at %s", v, snap, err, first.Snapshot)
+	}
+	if v, _, err := newRunner(st).Cell(ctx, "surface", 13, 47.08); !math.IsNaN(v) || err != nil {
+		t.Errorf("Cell with no value: %v, %v", v, err)
+	}
+}
+
+// A job over the chunk limit fails for good, before writing.
+func TestJobTooLarge(t *testing.T) {
+	st := storage.NewMemory(nil)
+	r := newRunner(st)
+	if _, err := r.Run(ctx, parse(t, layerJob)); err != nil {
+		t.Fatal(err)
+	}
+	r.MaxChunks = 1
+	_, err := r.Run(ctx, parse(t, `{"id": "big", "update": {"layer": "surface", "source": {"plane": {"box": `+seamBox+`, "value": 1}}}}`))
+	if !errors.Is(err, utmdb.ErrTooLarge) || !Permanent(err) {
+		t.Errorf("too large: %v", err)
+	}
+	if _, err := r.Run(ctx, parse(t, `{"id": "none", "update": {"layer": "nope", "source": {"plane": {"box": `+seamBox+`, "value": 1}}}}`)); !Permanent(err) {
+		t.Errorf("no such layer: %v, want a permanent error", err)
+	}
+}
+
+// A source is a variable of an Icechunk repository at a prefix of the bucket,
+// and the commit names the snapshot read.
+func TestIcechunkSource(t *testing.T) {
+	bucket := storage.NewMemory(nil)
+	src := storage.WithPrefix(bucket, "sources/patch-1")
+	const d = 0.002
+	const rows, cols = 50, 100
+	lons, lats, vals := make([]float64, cols), make([]float64, rows), make([]float32, rows*cols)
+	for c := range lons {
+		lons[c] = 11.9 + (float64(c)+0.5)*d
+	}
+	for r := range lats {
+		lats[r] = 47.1 - (float64(r)+0.5)*d
+		for c := range lons {
+			vals[r*cols+c] = 42
+		}
+	}
+	xs, _ := zarr.FromSlice([]uint64{cols}, lons)
+	ys, _ := zarr.FromSlice([]uint64{rows}, lats)
+	vs, _ := zarr.FromSlice([]uint64{rows, cols}, vals)
+	spec := &geozarr.DatasetSpec{Variables: []*geozarr.VariableSpec{
+		{Name: "x", Dims: []string{"x"}, Data: &geozarr.Data{Values: xs}},
+		{Name: "y", Dims: []string{"y"}, Data: &geozarr.Data{Values: ys}},
+		{Name: "dem", Dims: []string{"y", "x"}, Data: &geozarr.Data{Values: vs}},
+	}}
+	if err := spec.WriteCRS(space.LonLatCRS(), nil); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := icechunk.Create(ctx, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _ := repo.WritableSession(ctx, "main")
+	if err := icechunksrc.Write(ctx, w, "", spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.Commit(ctx, "source", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grid := storage.WithPrefix(bucket, "world")
+	r := newRunner(grid)
+	r.Source = func(prefix string) storage.Storage { return storage.WithPrefix(bucket, prefix) }
+	if _, err := r.Run(ctx, parse(t, layerJob)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Run(ctx, parse(t, `{"id": "ic-1", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "sources/patch-1", "variable": "dem", "kernel": "nearest"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Chunks["32"] == 0 || out.Chunks["33"] == 0 {
+		t.Errorf("outcome %+v", out)
+	}
+	if v := value(t, grid, 12.03, 47.05); v != 42 {
+		t.Errorf("value %v, want 42", v)
+	}
+	db, _ := utmdb.Open(ctx, grid, nil)
+	for si := range db.Repository().Ancestry(ctx, icechunk.AtBranch("main")) {
+		if want := "icechunk:sources/patch-1@" + snap.String() + ":dem"; si.Metadata["utm:source"] != want {
+			t.Errorf("source %v, want %s", si.Metadata["utm:source"], want)
+		}
+		break
+	}
+	_, err = r.Run(ctx, parse(t, `{"id": "ic-2", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "sources/none", "variable": "dem"}}}}`))
+	if !Permanent(err) || !strings.Contains(err.Error(), "no repository") {
+		t.Errorf("missing source: %v", err)
+	}
+	_, err = r.Run(ctx, parse(t, `{"id": "ic-3", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "sources/patch-1", "ref": "v9", "variable": "dem"}}}}`))
+	if !Permanent(err) {
+		t.Errorf("missing ref: %v, want a permanent error", err)
+	}
+}
+
+// The log follows a job from the queue to done, failed or dead.
+func TestLog(t *testing.T) {
+	l := Log{Storage: storage.NewMemory(nil)}
+	t0 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	j := parse(t, layerJob)
+	if err := l.Put(ctx, &Record{Job: j, Status: Queued, Queued: t0}); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Delivery{Log: l, Job: j, Attempt: 1}
+	if err := d.Start(ctx, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := l.Get(ctx, j.ID); r.Status != Running || r.Attempts != 1 || !r.Queued.Equal(t0) {
+		t.Errorf("started: %+v", r)
+	}
+	retry, err := d.Finish(ctx, t0.Add(2*time.Second), nil, errors.New("PUT repo: status 429 (storage: the store asked to retry later)"))
+	if err != nil || !retry {
+		t.Fatalf("throttled: retry %v, %v", retry, err)
+	}
+	if r, _ := l.Get(ctx, j.ID); r.Status != Retrying || r.Finished != nil || !strings.Contains(r.Error, "429") {
+		t.Errorf("retrying: %+v", r)
+	}
+
+	d = &Delivery{Log: l, Job: j, Attempt: 2}
+	if err := d.Start(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	retry, err = d.Finish(ctx, t0.Add(time.Minute+time.Second), &Outcome{Snapshot: "S"}, nil)
+	if err != nil || retry {
+		t.Fatalf("done: retry %v, %v", retry, err)
+	}
+	r, _ := l.Get(ctx, j.ID)
+	if r.Status != Done || r.Error != "" || r.Outcome.Snapshot != "S" || r.Attempts != 2 || r.Finished == nil {
+		t.Errorf("done: %+v", r)
+	}
+	// A late dead letter doesn't undo a job that got through.
+	if err := l.Bury(ctx, j, 3, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := l.Get(ctx, j.ID); r.Status != Done {
+		t.Errorf("buried after done: %+v", r)
+	}
+
+	// A permanent error fails the job without a retry; a job the queue gave
+	// up on is dead, even with no record from the service.
+	bad := parse(t, `{"id": "bad", "update": {"layer": "nope", "source": {"plane": {"box": [0, 0, 1, 1]}}}}`)
+	d = &Delivery{Log: l, Job: bad, Attempt: 1}
+	if err := d.Start(ctx, t0); err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := d.Finish(ctx, t0, nil, utmdb.ErrNoLayer); err != nil || retry {
+		t.Errorf("failed: retry %v, %v", retry, err)
+	}
+	if r, _ := l.Get(ctx, "bad"); r.Status != Failed || r.Finished == nil {
+		t.Errorf("failed: %+v", r)
+	}
+	ghost := parse(t, `{"id": "ghost", "layer": {"name": "g", "data_type": "float32", "native": "25m"}}`)
+	if err := l.Bury(ctx, ghost, 6, t0); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := l.Get(ctx, "ghost"); r.Status != Dead || r.Attempts != 6 {
+		t.Errorf("dead: %+v", r)
+	}
+	if r, err := l.Get(ctx, "never"); r != nil || err != nil {
+		t.Errorf("no record: %+v, %v", r, err)
+	}
+}

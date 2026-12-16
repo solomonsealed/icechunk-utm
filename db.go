@@ -41,8 +41,9 @@ var (
 	// ErrMetadata means commit metadata is too large. It would stay in the
 	// repository's repo object, which every commit rewrites.
 	ErrMetadata = errors.New("utmdb: commit metadata too large")
-	// ErrTooLarge means a read would hold too many cells.
-	ErrTooLarge = errors.New("utmdb: too many cells for one read")
+	// ErrTooLarge means a read would hold too many cells, or an update would
+	// cover more chunks than UpdateOptions.MaxChunks.
+	ErrTooLarge = errors.New("utmdb: too large")
 )
 
 // A DB is a grid in an Icechunk repository. It is safe for concurrent use.

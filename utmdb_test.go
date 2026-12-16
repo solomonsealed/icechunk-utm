@@ -1127,3 +1127,47 @@ func TestThrottledUpdate(t *testing.T) {
 		t.Errorf("run again: %+v, %v with %d commits", res, err, commits(t, db))
 	}
 }
+
+// An update over UpdateOptions.MaxChunks fails before reading or writing a
+// chunk. The count is every chunk the source's bounds cover, in each zone.
+func TestMaxChunks(t *testing.T) {
+	st := &countingStore{Memory: storage.NewMemory(nil)}
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	// Across 32|33, and across a chunk edge in each zone.
+	box := space.Box{West: 11.9, South: 47.05, East: 12.1, North: 47.4}
+	want := 0
+	for _, w := range space.Cover(box, elevation.Native) {
+		for range w.Chunks(1000) {
+			want++
+		}
+	}
+	if want < 4 {
+		t.Fatalf("the box covers %d chunks; the test wants several per zone", want)
+	}
+	before := commits(t, db)
+	patch := Patch{Layer: "surface", Source: source.Func{Box: box, At: always}}
+	_, err = db.Update(ctx, &UpdateOptions{MaxChunks: want - 1}, patch)
+	if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), fmt.Sprintf("covers %d chunks", want)) {
+		t.Fatalf("over the limit: %v", err)
+	}
+	if st.reads.Load() != 0 || st.writes.Load() != 0 || commits(t, db) != before {
+		t.Errorf("over the limit: %d chunk reads, %d chunk writes, %d commits", st.reads.Load(), st.writes.Load(), commits(t, db)-before)
+	}
+	res, err := db.Update(ctx, &UpdateOptions{MaxChunks: want}, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := 0
+	for _, n := range res.Chunks {
+		written += n
+	}
+	if len(res.Chunks) != 2 || written == 0 || written > want {
+		t.Errorf("at the limit: %v, %d chunks of %d covered", res.Chunks, written, want)
+	}
+}

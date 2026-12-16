@@ -59,6 +59,11 @@ type UpdateOptions struct {
 	Metadata map[string]any
 	// Concurrency is the chunks worked on at once. 1 if zero, as in a Worker.
 	Concurrency int
+	// MaxChunks, if set, is the most chunks the update may cover: counted from
+	// the bounds of its sources, which bounds the chunks it writes. A larger
+	// update fails with ErrTooLarge before anything is read or written, as a
+	// queue's job must fit in one Worker invocation.
+	MaxChunks int
 }
 
 // A Result says what an update did.
@@ -163,7 +168,9 @@ func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any,
 	}
 	res := &Result{Chunks: map[space.Zone]int{}}
 	layers := map[string]*layerInfo{}
-	for _, p := range patches {
+	runs := make([]*patchRun, len(patches))
+	covered := 0
+	for i, p := range patches {
 		l := layers[p.Layer]
 		if l == nil {
 			if l, err = loadLayer(s, p.Layer); err != nil {
@@ -171,10 +178,19 @@ func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any,
 			}
 			layers[p.Layer] = l
 		}
-		u, err := newPatchRun(s, l, p, res)
+		if runs[i], err = newPatchRun(s, l, p, res); err != nil {
+			return nil, err
+		}
+		n, err := runs[i].plan(ctx)
 		if err != nil {
 			return nil, err
 		}
+		covered += n
+	}
+	if opts.MaxChunks > 0 && covered > opts.MaxChunks {
+		return nil, fmt.Errorf("%w: the update covers %d chunks, over %d", ErrTooLarge, covered, opts.MaxChunks)
+	}
+	for _, u := range runs {
 		if err := u.run(ctx, opts.Concurrency); err != nil {
 			return nil, err
 		}
@@ -214,6 +230,7 @@ type patchRun struct {
 	patch    Patch
 	res      *Result
 	chunk    uint64
+	windows  []space.Window // the source covers, from plan
 
 	mu     sync.Mutex
 	arrays map[space.Zone]*openArray
@@ -265,12 +282,31 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 	return u.arrays[z], nil
 }
 
-func (u *patchRun) run(ctx context.Context, concurrency int) error {
+// plan finds the windows the patch's source covers, and returns how many
+// chunks they span.
+func (u *patchRun) plan(ctx context.Context) (int, error) {
 	box, err := u.patch.Source.Bounds(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	windows := space.Cover(box, u.layer.native)
+	u.windows = space.Cover(box, u.layer.native)
+	n := 0
+	for _, w := range u.windows {
+		n += chunksAcross(w.Row, w.Rows, u.chunk) * chunksAcross(w.Col, w.Cols, u.chunk)
+	}
+	return n, nil
+}
+
+// chunksAcross returns how many chunks of size cells cells [from, from+n) span.
+func chunksAcross(from, n, size uint64) int {
+	if n == 0 {
+		return 0
+	}
+	return int((from+n-1)/size - from/size + 1)
+}
+
+func (u *patchRun) run(ctx context.Context, concurrency int) error {
+	windows := u.windows
 	if concurrency <= 1 {
 		var b buffers
 		for _, zw := range windows {

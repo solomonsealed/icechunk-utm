@@ -87,5 +87,7 @@ Commit metadata keys:
 | --- | --- |
 | `utm:job` | The job that made this commit. A retry finds it, and writes nothing |
 | `utm:assumed_frame` | Why a source in another frame was accepted |
+| `utm:source` | What the update service read: `plane`, or `icechunk:<prefix>@<snapshot>:<variable>` |
+| `utm:service` | What ran the job, such as `icechunk-utm-worker/0` |
 | `utm:overviews_of` | The layer an overview commit rebuilt |
 | `utm:overviews_base` | The snapshot those overviews reflect |

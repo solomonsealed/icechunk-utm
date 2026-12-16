@@ -1,0 +1,13 @@
+{
+  "name": "icechunk-utm-worker",
+  "private": true,
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "./build.sh",
+    "dev": "./build.sh && wrangler dev",
+    "deploy": "./build.sh && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.152.0"
+  }
+}
