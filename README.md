@@ -121,7 +121,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 | --- | --- | --- |
 | COG and point-cloud sources, COG export | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
 | A CLI | Not part of the core | |
-| The Worker update service | It deploys resources | A queue consumer copying the exporter's, 429 handling in icechunk-go |
+| The Worker update service | It deploys resources | A queue consumer copying the exporter's |
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
@@ -144,6 +144,12 @@ Other things to know:
   before Create stored them has none. Give it them with
   `db.Repository().SetManifestSplitting(ctx, utmdb.DefaultSplitting())`, then
   `RewriteManifests` to re-split it at once.
+- R2 accepts one write a second to a key and answers more with 429, which every
+  commit's write of `repo` can meet. icechunk-go retries it, and the store's other
+  throttles, with upstream's backoff: 10 tries by default, set through the
+  `StorageSettings.Retries` of the `icechunk.Options` that `Create` and `Open` take.
+  Once the tries run out, `Update` fails with an error wrapping
+  `storage.ErrThrottled`, and nothing is committed.
 - Expiration and garbage collection stay with icechunk-python. They leave
   `overwritten/` and `transactions/` in place. Pause writers while they run: upstream's
   [issue 2524](https://github.com/earth-mover/icechunk/issues/2524) loses a rebasing

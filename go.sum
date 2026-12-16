@@ -4,8 +4,8 @@ github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXl
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/solomonsealed/geozarr-go v0.0.0-20261026043112-2e9013828282 h1:DEyrUN/RUiH03YjQtTx6bG1PSMMMRJJ6N0+DFZDQXeA=
 github.com/solomonsealed/geozarr-go v0.0.0-20261026043112-2e9013828282/go.mod h1:77NhRow0aQhLkBM1Izi78lgrRdDL4Z0pYSSRt0HssGg=
-github.com/solomonsealed/icechunk-go v0.0.0-20261215011201-9600a1f3ff87 h1:QNc/aQR975e8hJe0eFPUQ0FibCpNaFQNCGt43GdtB5g=
-github.com/solomonsealed/icechunk-go v0.0.0-20261215011201-9600a1f3ff87/go.mod h1:8VOe06UqGy8CfG9QVRspF/LbVSeGHMh9aFT7CcaO2JY=
+github.com/solomonsealed/icechunk-go v0.0.0-20261215222339-7e69566ec97d h1:tjIXgQgy5sKQ2mIr3cYGawyPyOnbM3WwRhZaIAw8kog=
+github.com/solomonsealed/icechunk-go v0.0.0-20261215222339-7e69566ec97d/go.mod h1:8VOe06UqGy8CfG9QVRspF/LbVSeGHMh9aFT7CcaO2JY=
 github.com/solomonsealed/zarr-go v0.0.0-20261031053404-f45e6850e792 h1:aB5tFPbKMaTxLSScHuqmFiqPLspEprqgfO+5LQgEYco=
 github.com/solomonsealed/zarr-go v0.0.0-20261031053404-f45e6850e792/go.mod h1:4pjc+YuimaOr93HlQzFVC9xMZ2brc49gg6ViMYus7u8=
 github.com/ulikunitz/xz v0.5.17 h1:flR0y/x1hgM8EGV1AW3Xll6T413G0glV8UfBwR617V4=
