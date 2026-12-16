@@ -7,6 +7,7 @@
 //	go run ./worker/cases -url … -chunks 100 largest
 //	go run ./worker/cases -url … -chunks 100 -merge add largest
 //	go run ./worker/cases -url … -chunks 100 killed
+//	go run ./worker/cases -url … -reader https://icechunk-utm-reader-staging.<account>.workers.dev -chunks 200 reads
 //
 // Each run's job ids start with -run (the time by default), so runs don't
 // collide. The cases share one layer, "surface" (float32 at 25 m), which the
@@ -39,12 +40,14 @@ var (
 	chunks  = flag.Int("chunks", 100, "largest, killed: chunks the job covers")
 	merge   = flag.String("merge", "", "largest: how the job merges, replace by default; add reads every chunk first, the costliest")
 	timeout = flag.Duration("timeout", 30*time.Minute, "how long to wait for the jobs")
+	reader  = flag.String("reader", "", "reads: the URL of the Worker that reads (the reader environment)")
+	readers = flag.Int("readers", 4, "reads: reads at a time")
 	token   = os.Getenv("JOBS_TOKEN")
 )
 
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: cases [flags] seam|burst|largest|killed")
+		fmt.Fprintln(os.Stderr, "usage: cases [flags] seam|burst|largest|killed|reads")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -65,6 +68,8 @@ func main() {
 		err = largest()
 	case "killed":
 		err = killed()
+	case "reads":
+		err = reads()
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -81,6 +86,10 @@ func fail(err error) {
 }
 
 func call(method, path string, body any, out any) (int, error) {
+	return callAt(*base, method, path, body, out)
+}
+
+func callAt(base, method, path string, body any, out any) (int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -89,7 +98,7 @@ func call(method, path string, body any, out any) (int, error) {
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, strings.TrimSuffix(*base, "/")+path, rd)
+	req, err := http.NewRequest(method, strings.TrimSuffix(base, "/")+path, rd)
 	if err != nil {
 		return 0, err
 	}
@@ -144,11 +153,15 @@ func wait(ids []string) (map[string]*job.Record, error) {
 }
 
 func cellValue(lon, lat float64) (float64, string, error) {
+	return cellAt(*base, lon, lat)
+}
+
+func cellAt(base string, lon, lat float64) (float64, string, error) {
 	var c struct {
 		Value    *float64 `json:"value"`
 		Snapshot string   `json:"snapshot"`
 	}
-	if _, err := call("GET", fmt.Sprintf("/cell?layer=surface&lon=%v&lat=%v", lon, lat), nil, &c); err != nil {
+	if _, err := callAt(base, "GET", fmt.Sprintf("/cell?layer=surface&lon=%v&lat=%v", lon, lat), nil, &c); err != nil {
 		return 0, "", err
 	}
 	if c.Value == nil {
@@ -386,6 +399,186 @@ func killed() error {
 	}
 	fmt.Printf("killed: the next job, %s, done at attempt 1\n", next)
 	return nil
+}
+
+// reads: reads through the reader, a Worker of its own, first while nothing
+// runs and then while a job of -chunks chunks adds 1. The reads must all
+// succeed and stay about as fast, and each must see the job whole or not at
+// all: the old value at the old tip, or the old value plus 1 at the job's.
+func reads() error {
+	if *reader == "" {
+		return errors.New("reads needs -reader")
+	}
+	box := covering(*chunks)
+	lon, lat := box.Centre()
+	type point struct {
+		lon, lat float64
+		inside   bool
+		before   float64
+	}
+	points := []*point{
+		{lon: lon, lat: lat, inside: true},
+		{lon: box.West + 0.01, lat: box.South + 0.01, inside: true},
+		{lon: 11.97, lat: 47.07},   // seam's box
+		{lon: 15.001, lat: 47.001}, // burst's box
+	}
+	var tip string
+	for i, p := range points {
+		for range 2 { // the first read starts Go in the reader
+			if _, _, err := cellAt(*reader, p.lon, p.lat); err != nil {
+				return err
+			}
+		}
+		v, snap, err := cellAt(*reader, p.lon, p.lat)
+		if err != nil {
+			return err
+		}
+		if i > 0 && snap != tip {
+			return fmt.Errorf("the tip moved from %s to %s before the job: something else is writing", tip, snap)
+		}
+		p.before, tip = v, snap
+	}
+
+	// read loops over the points with -readers at a time until stop is
+	// closed, and returns how long the reads took and what went wrong.
+	read := func(stop <-chan struct{}, check func(p *point, v float64, snap string) error) ([]time.Duration, []error) {
+		var mu sync.Mutex
+		var took []time.Duration
+		var errs []error
+		var wg sync.WaitGroup
+		for r := range *readers {
+			wg.Go(func() {
+				for i := r; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					p := points[i%len(points)]
+					start := time.Now()
+					v, snap, err := cellAt(*reader, p.lon, p.lat)
+					d := time.Since(start)
+					if err == nil {
+						err = check(p, v, snap)
+					}
+					mu.Lock()
+					took = append(took, d)
+					if err != nil {
+						errs = append(errs, err)
+					}
+					mu.Unlock()
+					time.Sleep(200 * time.Millisecond)
+				}
+			})
+		}
+		wg.Wait()
+		return took, errs
+	}
+	same := func(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) || math.Abs(a-b) < 1e-4 }
+
+	stop := make(chan struct{})
+	time.AfterFunc(30*time.Second, func() { close(stop) })
+	idle, errs := read(stop, func(p *point, v float64, snap string) error {
+		if snap != tip || !same(v, p.before) {
+			return fmt.Errorf("idle: at %v,%v %v at %s, want %v at %s", p.lon, p.lat, v, snap, p.before, tip)
+		}
+		return nil
+	})
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	fmt.Printf("reads: idle, %d reads: %s\n", len(idle), spread(idle))
+
+	id := fmt.Sprintf("%s-reads-%d", *runID, count(box))
+	if err := submit(plane(id, box, 1, 0, "add")); err != nil {
+		return err
+	}
+	var r job.Record
+	for r.Status != job.Running {
+		if _, err := call("GET", "/jobs/"+id, nil, &r); err != nil {
+			return err
+		}
+		if r.Status == job.Done || r.Status == job.Failed || r.Status == job.Dead {
+			return fmt.Errorf("%s was %s before reads began", id, r.Status)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	start := time.Now()
+	stop = make(chan struct{})
+	var seen sync.Map // snapshots read inside the box
+	done := make(chan error, 1)
+	go func() {
+		defer close(stop)
+		deadline := time.Now().Add(*timeout)
+		for time.Now().Before(deadline) {
+			var r job.Record
+			if _, err := call("GET", "/jobs/"+id, nil, &r); err != nil {
+				done <- err
+				return
+			}
+			if r.Status == job.Done || r.Status == job.Failed || r.Status == job.Dead {
+				done <- nil
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		done <- fmt.Errorf("%s didn't finish in %v", id, *timeout)
+	}()
+	busy, errs := read(stop, func(p *point, v float64, snap string) error {
+		want := p.before
+		if snap != tip && p.inside {
+			want++
+		}
+		if !same(v, want) {
+			return fmt.Errorf("busy: at %v,%v %v at %s, want %v: a read saw part of the job", p.lon, p.lat, v, snap, want)
+		}
+		if p.inside {
+			seen.Store(snap, true)
+		}
+		return nil
+	})
+	if err := <-done; err != nil {
+		return err
+	}
+	if _, err := call("GET", "/jobs/"+id, nil, &r); err != nil {
+		return err
+	}
+	if r.Status != job.Done {
+		return fmt.Errorf("%s: %s: %s", id, r.Status, r.Error)
+	}
+	snaps := 0
+	seen.Range(func(_, _ any) bool { snaps++; return true })
+	fmt.Printf("reads: during %s (%v, %d chunks written), %d reads: %s; inside the box they saw %d snapshots\n",
+		id, time.Since(start).Round(time.Second), sum(r.Outcome.Chunks), len(busy), spread(busy), snaps)
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("%d of %d reads failed: %w", len(errs), len(busy), err)
+	}
+	if mi, mb := median(idle), median(busy); mb > 2*mi {
+		return fmt.Errorf("reads slowed from a median of %v to %v while the job ran", mi, mb)
+	}
+	return nil
+}
+
+func sum(m map[string]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
+func median(d []time.Duration) time.Duration {
+	s := slices.Clone(d)
+	slices.Sort(s)
+	return s[len(s)/2]
+}
+
+// spread describes how long reads took.
+func spread(d []time.Duration) string {
+	s := slices.Clone(d)
+	slices.Sort(s)
+	at := func(q float64) time.Duration { return s[min(len(s)-1, int(q*float64(len(s))))].Round(time.Millisecond) }
+	return fmt.Sprintf("median %v, p90 %v, p99 %v, max %v", at(0.5), at(0.9), at(0.99), s[len(s)-1].Round(time.Millisecond))
 }
 
 // covering grows a box in zone 33 until it covers the chunks wanted.

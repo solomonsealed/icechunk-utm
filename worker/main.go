@@ -10,6 +10,9 @@
 //
 // All need the JOBS_TOKEN secret as a bearer token. worker.mjs hands queue
 // deliveries to /run and dead letters to /dead, which nothing else reaches.
+//
+// With READ_ONLY set, the same build serves only /cell, with no queue: the
+// reader environment in wrangler.jsonc, for reads apart from the jobs.
 package main
 
 import (
@@ -68,6 +71,15 @@ func main() {
 }
 
 func handle(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error) {
+	if r.Env.Var("READ_ONLY") != "" {
+		if r.URL.Path != "/cell" || r.Method != "GET" {
+			return nil, httpError{404, "not found: this Worker only reads (GET /cell)"}
+		}
+		if err := authorize(r); err != nil {
+			return nil, err
+		}
+		return cell(ctx, r)
+	}
 	switch {
 	case r.URL.Path == "/run":
 		return run(ctx, r)
@@ -303,9 +315,14 @@ func getRunner(env cfworker.Env) (*job.Runner, error) {
 	if runner != nil {
 		return runner, nil
 	}
-	maxChunks, err := strconv.Atoi(env.Var("MAX_CHUNKS"))
-	if err != nil {
-		return nil, fmt.Errorf("MAX_CHUNKS: %w", err)
+	// A reader writes nothing, so it needs no limit on jobs.
+	maxChunks := 0
+	if env.Var("READ_ONLY") == "" {
+		n, err := strconv.Atoi(env.Var("MAX_CHUNKS"))
+		if err != nil {
+			return nil, fmt.Errorf("MAX_CHUNKS: %w", err)
+		}
+		maxChunks = n
 	}
 	b := bucket(env)
 	runner = &job.Runner{

@@ -47,5 +47,23 @@
       }
     ]
   },
-  "workers_dev": true
+  "workers_dev": true,
+
+  "env": {
+    // A Worker of its own that only reads the staging grid (GET /cell), from
+    // the same build, with no queue: Phase 5's Reads unaffected case reads
+    // through it while a job runs. `npm run deploy:reader`; its JOBS_TOKEN is
+    // set with `wrangler secret put JOBS_TOKEN --env reader`.
+    "reader": {
+      "name": "icechunk-utm-reader-staging",
+      "vars": {
+        "GRID_PREFIX": "world",
+        "WORKLOAD": "icechunk-utm-reader-staging",
+        "READ_ONLY": "1"
+      },
+      "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "icechunk-utm-staging" }],
+      // No queue: it neither sends nor runs jobs.
+      "queues": { "producers": [], "consumers": [] }
+    }
+  }
 }
