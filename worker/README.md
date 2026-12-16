@@ -93,6 +93,7 @@ Results on staging on 2026-12-16:
 | Burst | Passed: 100 jobs queued in 0.9 s, all done in 5 min 33 s (0.3 jobs/s; median 2.8 s a job, longest 3.5 s), none retried, 100 commits, and the cell rose by exactly 100 |
 | Largest | Passed at 100, 200 and 300 chunks, each at its first attempt: see Job size below. `MAX_CHUNKS` is 200 |
 | Killed | Passed, with `limits.cpu_ms` at 10000: the job (100 chunks, adding 1) was stopped twice at 12 s of CPU (`exceededCpu`), each time before its commit. With the queue paused, the limit restored and deployed, and the queue resumed, attempt 3 committed. The cells rose by exactly 1, so the job was applied once, and the next job succeeded at its first attempt. Neither kill came after a commit, so `already_applied` wasn't reached here: `TestJobDeliveredTwice` covers that |
+| Expiration | Rehearsed on disk, where it passed: see the end of the Expiration runbook. Not yet run on R2, which needs an R2 API token's keys |
 | R2's limit (`/diag/rate`) | 20 writes to one key in a row at 4 a second: none refused, even with one try. At once, with one try: 1 of 5 and 3 of 10 refused with `Reduce your concurrent request rate for the same object. (10058)`. At once, with retries: 10 of 10 went through in 1.8 s |
 
 **Job size.** A job must fit in one invocation: 300 s of CPU (`limits.cpu_ms`,
@@ -160,5 +161,26 @@ the consumer while it runs:
 4. `npx wrangler queues resume-delivery icechunk-utm-jobs-staging`.
 
 Jobs keep their ids through this. Only a job delivered again after its own
-commit was expired could commit twice, and none waits that long. This runbook
-hasn't been run yet: Phase 5's Expiration case is its first run.
+commit was expired could commit twice, and none waits that long.
+
+The runbook hasn't run on R2 yet. It was rehearsed on disk on 2026-12-16, with
+icechunk-go's local storage and icechunk-python 2.4.2 on the same directory:
+
+- The job runner built a grid with a layer and 16 jobs: 10 adding 1 to a box
+  across 32|33, then, after the cutoff, 5 more and one plane elsewhere.
+- icechunk-python read the grid as Go wrote it (310 arrays). It expired the 12
+  snapshots older than the cutoff, which left 7 on `main`, and collected 20
+  chunks, 20 manifests and those 12 snapshots, 328 KB in all.
+- utmdb read the expired grid with every value as before: 15 in both zones,
+  and the plane's 7 elsewhere.
+- A job whose commit was kept, delivered again, reported `already_applied`. A
+  job whose commit was expired, delivered again, applied a second time: the
+  cells rose from 15 to 16. That is the edge above, and why the cutoff is in
+  days while the queue gives up on a job within minutes.
+- A new job after expiry committed as usual.
+
+Garbage collection kept all 19 transaction logs (9 KB), the expired snapshots'
+included. It also kept the copies of earlier `repo` files under `overwritten/`,
+about 1.7 KB each, which hold the operations log as upstream requires: each
+commit adds one, and expiring and collecting added two. Both grow slowly with the number of
+commits, and nothing collects them.
