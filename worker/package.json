@@ -5,7 +5,8 @@
   "scripts": {
     "build": "./build.sh",
     "dev": "./build.sh && wrangler dev",
-    "deploy": "./build.sh && wrangler deploy"
+    "deploy": "./build.sh && wrangler deploy",
+    "deploy:reader": "./build.sh && wrangler deploy --env reader"
   },
   "devDependencies": {
     "wrangler": "4.152.0"

@@ -15,7 +15,7 @@ This is staging only. `wrangler.jsonc` has no production environment.
 | `job` | The job format, the runner and the job log. No Workers code, so it is tested natively |
 | `main.go` | The Worker's Go side: `/jobs`, `/cell`, and the queue's deliveries |
 | `worker.mjs` | Starts Go, and restarts it after a crash or a CPU-limit kill (the exporter's logic), and hands it the queue |
-| `wrangler.jsonc` | One R2 bucket, a jobs queue with one consumer, and a dead-letter queue with its own |
+| `wrangler.jsonc` | One R2 bucket, a jobs queue with one consumer, and a dead-letter queue with its own. Its `reader` environment is a second Worker from the same build that only reads (`READ_ONLY`): `GET /cell`, with no queue |
 | `cases` | A driver for the Phase 5 cases, run from a laptop |
 
 R2 holds everything, in one bucket: the grid at `world/`, sources at any other
@@ -65,6 +65,8 @@ npx wrangler queues create icechunk-utm-jobs-staging
 npx wrangler queues create icechunk-utm-jobs-dead-staging
 openssl rand -hex 32 | tee /dev/stderr | npx wrangler secret put JOBS_TOKEN   # keep it for the cases
 npm run deploy
+npm run deploy:reader                                           # the Worker that only reads
+npx wrangler secret put JOBS_TOKEN --env reader               # the same token
 ```
 
 The first layer job creates the grid. Locally, `npm run dev` runs the same
@@ -80,6 +82,7 @@ go run ./worker/cases -url $url seam             # one job across 32|33: one com
 go run ./worker/cases -url $url -n 100 burst     # 100 jobs at once, each adding 1: the cell rises by 100
 go run ./worker/cases -url $url -chunks 200 -merge add largest   # a job at MAX_CHUNKS, the costly kind
 go run ./worker/cases -url $url -chunks 100 killed   # see Killed below
+go run ./worker/cases -url $url -reader https://icechunk-utm-reader-staging.<subdomain>.workers.dev -chunks 200 reads
 ```
 
 Each run prefixes its job ids with the time, and prints `PASS` or why not.
@@ -93,6 +96,7 @@ Results on staging on 2026-12-16:
 | Burst | Passed: 100 jobs queued in 0.9 s, all done in 5 min 33 s (0.3 jobs/s; median 2.8 s a job, longest 3.5 s), none retried, 100 commits, and the cell rose by exactly 100 |
 | Largest | Passed at 100, 200 and 300 chunks, each at its first attempt: see Job size below. `MAX_CHUNKS` is 200 |
 | Killed | Passed, with `limits.cpu_ms` at 10000: the job (100 chunks, adding 1) was stopped twice at 12 s of CPU (`exceededCpu`), each time before its commit. With the queue paused, the limit restored and deployed, and the queue resumed, attempt 3 committed. The cells rose by exactly 1, so the job was applied once, and the next job succeeded at its first attempt. Neither kill came after a commit, so `already_applied` wasn't reached here: `TestJobDeliveredTwice` covers that |
+| Reads unaffected | Passed. Through the reader, 4 reads at a time, each followed by a 200 ms pause, at points inside and outside the job's box: 273 reads in 30 s idle had a median of 238 ms (p90 276 ms, p99 327 ms). 2,271 reads during a 200-chunk job adding 1 (4 min 10 s, 163 chunks written) had a median of 236 ms (p90 267 ms, p99 321 ms, longest 618 ms). None failed, and each saw the job whole or not at all: the old value at the old tip, or the old value plus 1 at the job's. Inside the reader, as sampled by `wrangler tail`, a read took a median of 220 ms of wall time idle and 211 ms busy, and 26 ms of CPU in both |
 | Expiration | Rehearsed on disk, where it passed: see the end of the Expiration runbook. Not yet run on R2, which needs an R2 API token's keys |
 | R2's limit (`/diag/rate`) | 20 writes to one key in a row at 4 a second: none refused, even with one try. At once, with one try: 1 of 5 and 3 of 10 refused with `Reduce your concurrent request rate for the same object. (10058)`. At once, with retries: 10 of 10 went through in 1.8 s |
 
@@ -130,8 +134,13 @@ minutes after ran on the new one. Run a cheap job (`seam`) and check its version
 in `wrangler tail` before relying on a new limit, and wait as long before
 resuming the queue.
 
-**Reads unaffected.** Reads aren't served by this Worker, so a long job can't
-slow them. Reading through the map's Worker while `largest` runs checks it.
+**Reads unaffected.** Reads are served by a Worker of their own, so a long job
+can't slow them: they share only the bucket. `reads` reads through the reader
+for 30 s while nothing runs, then sends a job adding 1 to a box of `-chunks`
+chunks and reads throughout it. Every read must succeed and see the job whole or
+not at all, and their median mustn't double. A new secret reaches a Worker's
+isolates over a minute or so: until then some reads answer 503
+(`JOBS_TOKEN isn't set`).
 
 ## Expiration runbook
 
