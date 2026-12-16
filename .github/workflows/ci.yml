@@ -24,7 +24,8 @@ jobs:
 
   consistency:
     # The standard Python stack reads what Go writes, with PROJ as the oracle.
-    runs-on: macos-latest
+    # On Ubuntu: nothing in it needs macOS, whose runners can queue for an hour.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
