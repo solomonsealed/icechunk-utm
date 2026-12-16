@@ -84,6 +84,7 @@ is seamless across zones.
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
+| `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
 
 ## What an update does
 
@@ -121,7 +122,6 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 | --- | --- | --- |
 | COG and point-cloud sources, COG export | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
 | A CLI | Not part of the core | |
-| The Worker update service | It deploys resources | A queue consumer copying the exporter's |
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
@@ -144,9 +144,11 @@ Other things to know:
   before Create stored them has none. Give it them with
   `db.Repository().SetManifestSplitting(ctx, utmdb.DefaultSplitting())`, then
   `RewriteManifests` to re-split it at once.
-- R2 accepts one write a second to a key and answers more with 429, which every
-  commit's write of `repo` can meet. icechunk-go retries it, and the store's other
-  throttles, with upstream's backoff: 10 tries by default, set through the
+- R2 refuses concurrent writes to one key with 429 (10058 from a binding), which
+  writers committing at once meet on `repo`. Sequential writes aren't limited: on
+  staging, 20 in a row at 4 a second all went through, while 3 of 10 sent at once
+  were refused. icechunk-go retries these, and the store's other throttles, with
+  upstream's backoff: 10 tries by default, set through the
   `StorageSettings.Retries` of the `icechunk.Options` that `Create` and `Open` take.
   Once the tries run out, `Update` fails with an error wrapping
   `storage.ErrThrottled`, and nothing is committed.

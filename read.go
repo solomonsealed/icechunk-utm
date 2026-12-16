@@ -149,7 +149,7 @@ func (r *Reader) ReadWindow(ctx context.Context, layer string, w space.Window, o
 		limit = MaxReadCells
 	}
 	if w.Rows*w.Cols > uint64(limit) {
-		return nil, fmt.Errorf("%w: %d × %d", ErrTooLarge, w.Rows, w.Cols)
+		return nil, fmt.Errorf("%w: a read of %d × %d cells", ErrTooLarge, w.Rows, w.Cols)
 	}
 	a, c, err := r.open(l, w.Zone, w.Level, opts.Variable)
 	if err != nil {

@@ -1,0 +1,50 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+
+  // Staging only. A production environment is added when it is wanted, so a
+  // bare `wrangler deploy` can't touch anything but staging.
+  "name": "icechunk-utm-staging",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-01",
+  "observability": { "enabled": true },
+
+  // A job is at most MAX_CHUNKS chunks: CPU is billed on what is used, so a
+  // ceiling nothing reaches costs nothing.
+  "limits": { "cpu_ms": 300000 },
+
+  "vars": {
+    // The grid's repository, its sources and the job log (jobs/) share BUCKET.
+    "GRID_PREFIX": "world",
+    // The most chunks a job may cover. Phase 5's Largest case sets the real
+    // number; the plan starts at 100.
+    "MAX_CHUNKS": "100",
+    "WORKLOAD": "icechunk-utm-staging",
+    "DEAD_QUEUE": "icechunk-utm-jobs-dead-staging"
+    // JOBS_TOKEN is a secret: `wrangler secret put JOBS_TOKEN`, or .dev.vars.
+  },
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "icechunk-utm-staging" }],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "icechunk-utm-jobs-staging" }],
+    "consumers": [
+      {
+        // One job per invocation and one invocation at a time: commits are
+        // serial, so they never rebase on one another or write the repo
+        // object at the same time, which R2 refuses (10058).
+        "queue": "icechunk-utm-jobs-staging",
+        "max_batch_size": 1,
+        "max_batch_timeout": 1,
+        "max_concurrency": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "icechunk-utm-jobs-dead-staging"
+      },
+      {
+        // Marks the jobs the queue gave up on as dead in the job log.
+        "queue": "icechunk-utm-jobs-dead-staging",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1
+      }
+    ]
+  },
+  "workers_dev": true
+}
