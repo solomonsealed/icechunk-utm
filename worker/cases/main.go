@@ -5,6 +5,7 @@
 //	go run ./worker/cases -url https://icechunk-utm-staging.<account>.workers.dev seam
 //	go run ./worker/cases -url … -n 100 burst
 //	go run ./worker/cases -url … -chunks 100 largest
+//	go run ./worker/cases -url … -chunks 100 killed
 //
 // Each run's job ids start with -run (the time by default), so runs don't
 // collide. The cases share one layer, "surface" (float32 at 25 m), which the
@@ -34,14 +35,14 @@ var (
 	base    = flag.String("url", "http://localhost:8787", "the service's URL")
 	runID   = flag.String("run", time.Now().UTC().Format("20060102-150405"), "prefix of this run's job ids")
 	n       = flag.Int("n", 100, "burst: jobs queued at once")
-	chunks  = flag.Int("chunks", 100, "largest: chunks the job covers")
+	chunks  = flag.Int("chunks", 100, "largest, killed: chunks the job covers")
 	timeout = flag.Duration("timeout", 30*time.Minute, "how long to wait for the jobs")
 	token   = os.Getenv("JOBS_TOKEN")
 )
 
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: cases [flags] seam|burst|largest")
+		fmt.Fprintln(os.Stderr, "usage: cases [flags] seam|burst|largest|killed")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -60,6 +61,8 @@ func main() {
 		err = burst()
 	case "largest":
 		err = largest()
+	case "killed":
+		err = killed()
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -279,16 +282,7 @@ func burst() error {
 
 // largest: one job covering -chunks chunks, for the time and memory it takes.
 func largest() error {
-	// Grow a box in zone 33 until it covers the chunks wanted.
-	lat := 47.05
-	box := space.Box{West: 15, South: lat, East: 15, North: lat + 0.2}
-	for count(box) < *chunks {
-		box.East += 0.05
-		if box.East > 17.9 {
-			box.North += 0.2
-			box.East = 15
-		}
-	}
+	box := covering(*chunks)
 	id := fmt.Sprintf("%s-largest-%d", *runID, count(box))
 	start := time.Now()
 	if err := submit(plane(id, box, 7, 0, "")); err != nil {
@@ -309,6 +303,101 @@ func largest() error {
 	fmt.Printf("largest: %d chunks covered, %d written, in %v (%v in the Worker), attempts %d\n",
 		count(box), written, time.Since(start).Round(time.Millisecond), took(r).Round(time.Millisecond), r.Attempts)
 	return nil
+}
+
+// killed: a job of -chunks chunks adding 1, sent while limits.cpu_ms is too
+// low for it. The case follows the job as the limit kills it and the queue
+// delivers it again, which goes on until the limit is restored and deployed.
+// Then the job must finish with its cells risen by exactly 1, so applied once,
+// and the next job must succeed at its first attempt.
+func killed() error {
+	box := covering(*chunks)
+	lon, lat := box.Centre()
+	points := [][2]float64{{lon, lat}, {box.West + 0.01, box.South + 0.01}, {box.East - 0.01, box.North - 0.01}}
+	before := make([]float64, len(points))
+	for i, p := range points {
+		v, _, err := cellValue(p[0], p[1])
+		if err != nil {
+			return err
+		}
+		if math.IsNaN(v) {
+			v = 0
+		}
+		before[i] = v
+	}
+	id := fmt.Sprintf("%s-killed-%d", *runID, count(box))
+	start := time.Now()
+	if err := submit(plane(id, box, 1, 0, "add")); err != nil {
+		return err
+	}
+	fmt.Printf("killed: sent %s, covering %d chunks\n", id, count(box))
+	deadline := start.Add(*timeout)
+	var r job.Record
+	last, warned := "", false
+	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s still %s after %v", id, r.Status, *timeout)
+		}
+		if _, err := call("GET", "/jobs/"+id, nil, &r); err != nil {
+			return err
+		}
+		if now := fmt.Sprintf("%s, attempt %d", r.Status, r.Attempts); now != last {
+			fmt.Printf("killed: %v: %s\n", time.Since(start).Round(time.Second), now)
+			last = now
+		}
+		if r.Attempts > 1 && !warned {
+			fmt.Println("killed: the job was stopped and delivered again: restore limits.cpu_ms and deploy")
+			warned = true
+		}
+		if r.Status == job.Done || r.Status == job.Failed || r.Status == job.Dead {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if r.Status != job.Done {
+		return fmt.Errorf("%s: %s after %d attempts: %s", id, r.Status, r.Attempts, r.Error)
+	}
+	if r.Attempts < 2 {
+		return fmt.Errorf("%s finished at its first attempt: lower limits.cpu_ms until it is killed", id)
+	}
+	fmt.Printf("killed: %s done at attempt %d in %v, already applied %v, snapshot %s\n",
+		id, r.Attempts, time.Since(start).Round(time.Second), r.Outcome.AlreadyApplied, r.Outcome.Snapshot)
+	for i, p := range points {
+		v, _, err := cellValue(p[0], p[1])
+		if err != nil {
+			return err
+		}
+		if got := v - before[i]; math.Abs(got-1) > 0.001 {
+			return fmt.Errorf("at %v the cell rose by %v, want 1", p, got)
+		}
+	}
+	next := *runID + "-killed-next"
+	if err := submit(plane(next, space.Box{West: 16.5, South: 46.5, East: 16.502, North: 46.502}, 1, 0, "add")); err != nil {
+		return err
+	}
+	recs, err := wait([]string{next})
+	if err != nil {
+		return err
+	}
+	if n := recs[next]; n.Status != job.Done || n.Attempts != 1 {
+		return fmt.Errorf("the next job: %s at attempt %d: %s", n.Status, n.Attempts, n.Error)
+	}
+	fmt.Printf("killed: the next job, %s, done at attempt 1\n", next)
+	return nil
+}
+
+// covering grows a box in zone 33 until it covers the chunks wanted.
+func covering(chunks int) space.Box {
+	lat := 47.05
+	box := space.Box{West: 15, South: lat, East: 15, North: lat + 0.2}
+	for count(box) < chunks {
+		box.East += 0.05
+		if box.East > 17.9 {
+			box.North += 0.2
+			box.East = 15
+		}
+	}
+	return box
 }
 
 // count returns the chunks of 1000 cells at 25 m a box covers, as Update

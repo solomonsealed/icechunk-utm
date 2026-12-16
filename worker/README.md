@@ -79,6 +79,7 @@ url=https://icechunk-utm-staging.<subdomain>.workers.dev
 go run ./worker/cases -url $url seam             # one job across 32|33: one commit in two zones
 go run ./worker/cases -url $url -n 100 burst     # 100 jobs at once, each adding 1: the cell rises by 100
 go run ./worker/cases -url $url -chunks 100 largest
+go run ./worker/cases -url $url -chunks 100 killed   # see Killed below
 ```
 
 Each run prefixes its job ids with the time, and prints `PASS` or why not.
@@ -90,14 +91,24 @@ Results on staging on 2026-12-16, with `MAX_CHUNKS` 100:
 | --- | --- |
 | Seam | Passed: one commit, 2 chunks in each of 32 and 33, values checked; 4.4 s in the Worker, including opening the grid |
 | Burst | Passed: 100 jobs queued in 0.9 s, all done in 5 min 33 s (0.3 jobs/s; median 2.8 s a job, longest 3.5 s), none retried, 100 commits, and the cell rose by exactly 100 |
-| Largest | Passed: 100 chunks covered, 83 written, in 59 s of wall time in the Worker, on the first attempt. Its CPU time hasn't been measured, so 100 isn't the final limit |
+| Largest | Passed: 100 chunks covered, 83 written, in 59 s of wall time in the Worker and 33 s of CPU, on the first attempt. Adding to cells that hold values costs more, as it reads them first: the same 100 chunks with the `add` merge took 46 s of CPU in one run and 67 s in another |
+| Killed | Passed, with `limits.cpu_ms` at 10000: the job (100 chunks, adding 1) was stopped twice at 12 s of CPU (`exceededCpu`), each time before its commit. With the queue paused, the limit restored and deployed, and the queue resumed, attempt 3 committed. The cells rose by exactly 1, so the job was applied once, and the next job succeeded at its first attempt. Neither kill came after a commit, so `already_applied` wasn't reached here: `TestJobDeliveredTwice` covers that |
 | R2's limit (`/diag/rate`) | 20 writes to one key in a row at 4 a second: none refused, even with one try. At once, with one try: 1 of 5 and 3 of 10 refused with `Reduce your concurrent request rate for the same object. (10058)`. At once, with retries: 10 of 10 went through in 1.8 s |
 
-**Killed.** Lower `limits.cpu_ms` in `wrangler.jsonc` and deploy, then run
-`largest` until the job is killed. Restore the limit and deploy again. The queue
-then delivers the job again: it must finish as `done` with one commit, and the
-next job must succeed too. A second delivery of a job that had committed
-reports `already_applied`.
+**Killed.** Lower `limits.cpu_ms` in `wrangler.jsonc` below the job's CPU time
+and deploy, then run `killed`. It sends a job that adds 1 and follows it. When
+it reports that the job was delivered again, pause the queue
+(`wrangler queues pause-delivery`), restore the limit, deploy, and resume the
+queue. The job must then finish as `done`, with its cells risen by exactly 1,
+and the next job must succeed at its first attempt. A second delivery of a job
+that had committed reports `already_applied`.
+
+After a deploy, the queue's consumer can keep running the previous version for
+a while, though requests reach the new one at once: on staging, a job consumed
+13 s after a deploy ran on the old version, with the old limit, and one 2
+minutes after ran on the new one. Run a cheap job (`seam`) and check its version
+in `wrangler tail` before relying on a new limit, and wait as long before
+resuming the queue.
 
 **Reads unaffected.** Reads aren't served by this Worker, so a long job can't
 slow them. Reading through the map's Worker while `largest` runs checks it.
