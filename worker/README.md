@@ -97,7 +97,7 @@ Results on staging on 2026-12-16:
 | Largest | Passed at 100, 200 and 300 chunks, each at its first attempt: see Job size below. `MAX_CHUNKS` is 200 |
 | Killed | Passed, with `limits.cpu_ms` at 10000: the job (100 chunks, adding 1) was stopped twice at 12 s of CPU (`exceededCpu`), each time before its commit. With the queue paused, the limit restored and deployed, and the queue resumed, attempt 3 committed. The cells rose by exactly 1, so the job was applied once, and the next job succeeded at its first attempt. Neither kill came after a commit, so `already_applied` wasn't reached here: `TestJobDeliveredTwice` covers that |
 | Reads unaffected | Passed. Through the reader, 4 reads at a time, each followed by a 200 ms pause, at points inside and outside the job's box: 273 reads in 30 s idle had a median of 238 ms (p90 276 ms, p99 327 ms). 2,271 reads during a 200-chunk job adding 1 (4 min 10 s, 163 chunks written) had a median of 236 ms (p90 267 ms, p99 321 ms, longest 618 ms). None failed, and each saw the job whole or not at all: the old value at the old tip, or the old value plus 1 at the job's. Inside the reader, as sampled by `wrangler tail`, a read took a median of 220 ms of wall time idle and 211 ms busy, and 26 ms of CPU in both |
-| Expiration | Rehearsed on disk, where it passed: see the end of the Expiration runbook. Not yet run on R2, which needs an R2 API token's keys |
+| Expiration | Passed on R2, by the runbook: with the queue paused and no job unfinished, 113 of 117 snapshots expired and garbage collection removed 715 chunks, 115 manifests and the 113 snapshots (4.2 MB) in 8 s. Five cells read the same before and after, through both Workers and from a fresh process with no cache, and a seam job after resuming succeeded at its first attempt. See the end of the Expiration runbook |
 | R2's limit (`/diag/rate`) | 20 writes to one key in a row at 4 a second: none refused, even with one try. At once, with one try: 1 of 5 and 3 of 10 refused with `Reduce your concurrent request rate for the same object. (10058)`. At once, with retries: 10 of 10 went through in 1.8 s |
 
 **Job size.** A job must fit in one invocation: 300 s of CPU (`limits.cpu_ms`,
@@ -152,15 +152,16 @@ the consumer while it runs:
 1. `npx wrangler queues pause-delivery icechunk-utm-jobs-staging`. Jobs can
    still be sent; they wait in the queue.
 2. Wait until no job in the log is `running`.
-3. Expire and collect with icechunk-python through R2's S3 API, using an R2 API
-   token's keys:
+3. Expire and collect with icechunk-python through R2's S3 API, using the keys
+   of an R2 API token with Object Read & Write on the bucket. `.r2-keys` is
+   ignored by git, for keeping them in a file:
 
    ```python
    import datetime, icechunk
    storage = icechunk.s3_storage(
        bucket="icechunk-utm-staging", prefix="world", region="auto",
        endpoint_url="https://<account id>.r2.cloudflarestorage.com",
-       access_key_id="…", secret_access_key="…")
+       access_key_id="…", secret_access_key="…", force_path_style=True)
    repo = icechunk.Repository.open(storage)
    cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=30)
    repo.expire_snapshots(older_than=cutoff)
@@ -172,8 +173,25 @@ the consumer while it runs:
 Jobs keep their ids through this. Only a job delivered again after its own
 commit was expired could commit twice, and none waits that long.
 
-The runbook hasn't run on R2 yet. It was rehearsed on disk on 2026-12-16, with
-icechunk-go's local storage and icechunk-python 2.4.2 on the same directory:
+It ran on staging's R2 on 2026-12-16, with icechunk-python 2.4.2:
+
+- The job log held 115 jobs, all done. With the queue paused, the grid had 117
+  snapshots, 105 of them from the first Phase 5 runs.
+- The cutoff was 20:00 UTC that day, so that most of the history would go,
+  with the queue paused and nothing running. 113 snapshots expired, leaving
+  the root and the three newest.
+- Garbage collection removed 715 chunks, among them those of the Killed case's
+  stopped attempts, which no snapshot used, plus 115 manifests and the 113
+  snapshots: 4.2 MB. Expiry and collection took 8 s together.
+- Five cells, in the boxes of Seam, Burst, Largest at 200 and 300 chunks, and
+  Killed's next job, read the same values at the same tip before and after.
+  They were read through the reader, the update service, and a fresh Go
+  process reading R2 through its S3 API, which no cache could answer.
+- After the queue resumed, a seam job committed at its first attempt, with its
+  values checked.
+
+Before that, it was rehearsed on disk, with icechunk-go's local storage and
+icechunk-python 2.4.2 on the same directory:
 
 - The job runner built a grid with a layer and 16 jobs: 10 adding 1 to a box
   across 32|33, then, after the cutoff, 5 more and one plane elsewhere.
@@ -191,5 +209,7 @@ icechunk-go's local storage and icechunk-python 2.4.2 on the same directory:
 Garbage collection kept all 19 transaction logs (9 KB), the expired snapshots'
 included. It also kept the copies of earlier `repo` files under `overwritten/`,
 about 1.7 KB each, which hold the operations log as upstream requires: each
-commit adds one, and expiring and collecting added two. Both grow slowly with the number of
-commits, and nothing collects them.
+commit adds one, and expiring and collecting added two. Both grow slowly with
+the number of commits, and nothing collects them. On R2 likewise: afterwards
+there were 118 transaction logs and 119 `overwritten/` copies (0.8 MB) for 5
+snapshots.
