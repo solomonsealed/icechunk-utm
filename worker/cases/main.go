@@ -5,6 +5,7 @@
 //	go run ./worker/cases -url https://icechunk-utm-staging.<account>.workers.dev seam
 //	go run ./worker/cases -url … -n 100 burst
 //	go run ./worker/cases -url … -chunks 100 largest
+//	go run ./worker/cases -url … -chunks 100 -merge add largest
 //	go run ./worker/cases -url … -chunks 100 killed
 //
 // Each run's job ids start with -run (the time by default), so runs don't
@@ -36,6 +37,7 @@ var (
 	runID   = flag.String("run", time.Now().UTC().Format("20060102-150405"), "prefix of this run's job ids")
 	n       = flag.Int("n", 100, "burst: jobs queued at once")
 	chunks  = flag.Int("chunks", 100, "largest, killed: chunks the job covers")
+	merge   = flag.String("merge", "", "largest: how the job merges, replace by default; add reads every chunk first, the costliest")
 	timeout = flag.Duration("timeout", 30*time.Minute, "how long to wait for the jobs")
 	token   = os.Getenv("JOBS_TOKEN")
 )
@@ -285,7 +287,7 @@ func largest() error {
 	box := covering(*chunks)
 	id := fmt.Sprintf("%s-largest-%d", *runID, count(box))
 	start := time.Now()
-	if err := submit(plane(id, box, 7, 0, "")); err != nil {
+	if err := submit(plane(id, box, 7, 0, *merge)); err != nil {
 		return err
 	}
 	recs, err := wait([]string{id})
@@ -300,8 +302,8 @@ func largest() error {
 	for _, c := range r.Outcome.Chunks {
 		written += c
 	}
-	fmt.Printf("largest: %d chunks covered, %d written, in %v (%v in the Worker), attempts %d\n",
-		count(box), written, time.Since(start).Round(time.Millisecond), took(r).Round(time.Millisecond), r.Attempts)
+	fmt.Printf("largest: %d chunks covered, %d written, merge %q, in %v (%v in the Worker), attempts %d\n",
+		count(box), written, *merge, time.Since(start).Round(time.Millisecond), took(r).Round(time.Millisecond), r.Attempts)
 	return nil
 }
 
