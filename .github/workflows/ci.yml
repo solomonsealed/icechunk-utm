@@ -3,12 +3,19 @@ name: ci
 on:
   push:
   pull_request:
+  # Nightly, on main: everything, with the tests on macOS too.
+  schedule:
+    - cron: "17 3 * * *"
+  # By hand, from the Actions tab or `gh workflow run ci`, on any branch.
+  workflow_dispatch:
 
 jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runners can queue for hours, which held up every run on
+        # 2026-12-16, so macOS runs nightly and by hand, and Ubuntu always.
+        os: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
