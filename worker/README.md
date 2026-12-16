@@ -78,22 +78,41 @@ export JOBS_TOKEN=…
 url=https://icechunk-utm-staging.<subdomain>.workers.dev
 go run ./worker/cases -url $url seam             # one job across 32|33: one commit in two zones
 go run ./worker/cases -url $url -n 100 burst     # 100 jobs at once, each adding 1: the cell rises by 100
-go run ./worker/cases -url $url -chunks 100 largest
+go run ./worker/cases -url $url -chunks 200 -merge add largest   # a job at MAX_CHUNKS, the costly kind
 go run ./worker/cases -url $url -chunks 100 killed   # see Killed below
 ```
 
 Each run prefixes its job ids with the time, and prints `PASS` or why not.
 `cases` creates the `surface` layer the first time.
 
-Results on staging on 2026-12-16, with `MAX_CHUNKS` 100:
+Results on staging on 2026-12-16:
 
 | Case | Result |
 | --- | --- |
 | Seam | Passed: one commit, 2 chunks in each of 32 and 33, values checked; 4.4 s in the Worker, including opening the grid |
 | Burst | Passed: 100 jobs queued in 0.9 s, all done in 5 min 33 s (0.3 jobs/s; median 2.8 s a job, longest 3.5 s), none retried, 100 commits, and the cell rose by exactly 100 |
-| Largest | Passed: 100 chunks covered, 83 written, in 59 s of wall time in the Worker and 33 s of CPU, on the first attempt. Adding to cells that hold values costs more, as it reads them first: the same 100 chunks with the `add` merge took 46 s of CPU in one run and 67 s in another |
+| Largest | Passed at 100, 200 and 300 chunks, each at its first attempt: see Job size below. `MAX_CHUNKS` is 200 |
 | Killed | Passed, with `limits.cpu_ms` at 10000: the job (100 chunks, adding 1) was stopped twice at 12 s of CPU (`exceededCpu`), each time before its commit. With the queue paused, the limit restored and deployed, and the queue resumed, attempt 3 committed. The cells rose by exactly 1, so the job was applied once, and the next job succeeded at its first attempt. Neither kill came after a commit, so `already_applied` wasn't reached here: `TestJobDeliveredTwice` covers that |
 | R2's limit (`/diag/rate`) | 20 writes to one key in a row at 4 a second: none refused, even with one try. At once, with one try: 1 of 5 and 3 of 10 refused with `Reduce your concurrent request rate for the same object. (10058)`. At once, with retries: 10 of 10 went through in 1.8 s |
+
+**Job size.** A job must fit in one invocation: 300 s of CPU (`limits.cpu_ms`,
+the most there is) and 15 minutes of wall time for a queue's consumer. Largest
+runs on staging, with CPU time from `wrangler tail`:
+
+| Chunks covered | Written | Merge | CPU | Wall time in the Worker | CPU a chunk written |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 100 | 83 | replace | 33 s | 59 s | 0.40 s |
+| 100 | 83 | add | 46 s and 67 s | 80 s and 104 s | 0.55–0.81 s |
+| 200 | 163 | add | 89 s | 2 min 37 s | 0.55 s |
+| 300 | 237 | replace | 204 s | 4 min 30 s | 0.86 s |
+| 300 | 237 | add | 226 s | 5 min 25 s | 0.95 s |
+
+`add` reads every chunk before writing it, so it is the costliest merge. The CPU
+a chunk takes varies by about half between runs of the same job, and was highest
+in the two 300-chunk runs, which ran one after the other. Whether the cost grows
+faster than the job, or those runs were on a slower machine, isn't known yet: a
+native comparison of 100 and 300 chunks under the Worker's memory limit would
+tell. 300 chunks left too little room under the limit, so `MAX_CHUNKS` is 200.
 
 **Killed.** Lower `limits.cpu_ms` in `wrangler.jsonc` below the job's CPU time
 and deploy, then run `killed`. It sends a job that adds 1 and follows it. When
