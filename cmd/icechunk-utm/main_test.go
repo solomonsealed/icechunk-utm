@@ -13,11 +13,14 @@ import (
 	"strings"
 	"testing"
 
+	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/geotiff-go/cog"
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/storage"
 	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/export"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 	zarr "github.com/solomonsealed/zarr-go"
@@ -141,6 +144,32 @@ func TestCommands(t *testing.T) {
 	coarse := filepath.Join(dir, "coarse.zarr")
 	cli(t, "read", world, "elevation", "-bbox", box, "-level", "50m", "-o", coarse)
 	checkPieces(t, world, coarse, space.Box{West: -120.1, South: 49.22, East: -119.9, North: 49.28}, space.M50, nil)
+
+	// A box zone 11 holds, grown to whole kilometres, as a COG with its overview.
+	tif := filepath.Join(dir, "window.tif")
+	exportBox := []string{"export", world, "elevation", "-bbox", "-120.05,49.2,-119.85,49.3", "-level", "25m", "-o", tif}
+	w, _ := space.Fit(space.Box{West: -120.05, South: 49.2, East: -119.85, North: 49.3}, space.M25)
+	w = export.Align(w, space.KM1)
+	if out, want := cli(t, exportBox...), fmt.Sprintf("%s  EPSG:32611  %d x %d  25m 50m\n", tif, w.Rows, w.Cols); out != want {
+		t.Errorf("export printed %q, want %q", out, want)
+	}
+	report, err := cog.Validate(ctx, zarr.NewLocalStoreReadOnly(dir), "window.tif", &cog.ValidateOptions{Full: true})
+	if err != nil || !report.Valid() {
+		t.Errorf("the export isn't a valid COG: %v %+v", err, report)
+	}
+	f, err := geotiff.Open(ctx, zarr.NewLocalStoreReadOnly(dir), "window.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img := f.Main(); img.Width() != int(w.Cols) || img.Height() != int(w.Rows) || len(f.Overviews(img)) != 1 {
+		t.Errorf("the export is %d x %d with %d overviews, want %d x %d with 1", img.Width(), img.Height(), len(f.Overviews(img)), w.Cols, w.Rows)
+	}
+	if err := cliErr(exportBox...); err == nil {
+		t.Error("export wrote over an earlier export")
+	}
+	if err := cliErr("export", world, "elevation", "-bbox", box, "-level", "25m", "-o", filepath.Join(dir, "wide.tif")); err == nil {
+		t.Error("export of a box no one zone holds")
+	}
 
 	out = cli(t, "log", world)
 	for _, want := range []string{

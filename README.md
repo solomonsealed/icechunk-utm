@@ -83,6 +83,7 @@ icechunk-utm layer add ./world elevation -dtype int32 -fill -2147483648 -scale 0
 icechunk-utm update    ./world elevation -src patch.zarr -var dem -vertical EGM2008 -job 2026-11-02-a
 icechunk-utm overviews ./world elevation
 icechunk-utm read      ./world elevation -bbox -123.2,49.2,-123.0,49.3 -level 25m -o piece.zarr
+icechunk-utm export    ./world elevation -bbox -123.2,49.2,-123.0,49.3 -level 25m -o piece.tif
 icechunk-utm locate    -123.12 49.28
 icechunk-utm log       ./world
 ```
@@ -90,7 +91,9 @@ icechunk-utm log       ./world
 A repository or source is a path, or an `s3://`, `r2://`, `gs://` or `http(s)://`
 URL, as icechunk-go's CLI takes them. `update` reads a variable of a Zarr store or an
 Icechunk repository. `read` writes a group per zone, with the grid's georeferencing
-and `x` and `y` coordinates. `icechunk-utm <command> -h` lists a command's flags.
+and `x` and `y` coordinates. `export` writes a box one zone holds as a COG, grown to
+whole kilometres so it can have overviews. `icechunk-utm <command> -h` lists a
+command's flags.
 
 ## Packages
 
@@ -103,7 +106,7 @@ and `x` and `y` coordinates. `icechunk-utm <command> -h` lists a command's flags
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
-| `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `locate` and `log` |
+| `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
 
 ## What an update does

@@ -6,6 +6,7 @@
 //	icechunk-utm overviews <repo> <layer> [-since ref]
 //	icechunk-utm locate    <lon> <lat>
 //	icechunk-utm read      <repo> <layer> -bbox west,south,east,north -level 25m -o piece.zarr
+//	icechunk-utm export    <repo> <layer> -bbox west,south,east,north -level 25m -o window.tif
 //	icechunk-utm log       <repo>
 //
 // A repository, and update's -src, is a local path, or a file://, http(s)://,
@@ -37,10 +38,12 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/solomonsealed/geotiff-go/cog"
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
 	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/export"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
@@ -55,6 +58,7 @@ const usage = `usage: icechunk-utm <command> [arguments] [flags]
   overviews  <repo> <layer>          rebuild a layer's overviews
   locate     <lon> <lat>             a point's zone, cell, chunk and 100 km square at every level
   read       <repo> <layer>          write a box's cells to a new Zarr store
+  export     <repo> <layer>          write a box of one zone, with its overviews, as a COG
   log        <repo>                  list commits
 
 "icechunk-utm <command> -h" lists a command's flags.
@@ -103,6 +107,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return locate(args, stdout, stderr)
 	case "read":
 		return read(ctx, args, stdout, stderr)
+	case "export":
+		return exportCOG(ctx, args, stdout, stderr)
 	case "log":
 		return history(ctx, args, stdout, stderr)
 	case "help", "-h", "-help", "--help":
@@ -725,6 +731,76 @@ func writePiece(ctx context.Context, store zarr.WritableStore, name string, p *u
 		{Name: name, Dims: []string{"y", "x"}, Data: &geozarr.Data{Values: vals}, Attrs: attrs},
 	}}
 	return geozarr.Write(ctx, store, p.Window.Zone.String(), ds, nil)
+}
+
+func exportCOG(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("export", "<repo> <layer> -bbox west,south,east,north -level L -o out.tif [flags]", stderr)
+	bbox := fs.String("bbox", "", "the box to export, in degrees, which one zone must hold: `west,south,east,north`")
+	level := fs.String("level", "", "the file's full resolution: a level of the layer")
+	out := fs.String("o", "", "the new GeoTIFF file")
+	align := fs.String("align", "1km", "grow the box's window to whole cells of this level, so the file has overviews up to it: none if empty")
+	variable := fs.String("var", "", "the variable to export: the layer's own if empty")
+	ref := fs.String("ref", "main", "the branch, tag or snapshot to export")
+	pos, err := parse(fs, args, 2)
+	if err != nil {
+		return err
+	}
+	if err := required(fs, "bbox", "level", "o"); err != nil {
+		return err
+	}
+	box, err := parseBox(*bbox)
+	if err != nil {
+		return err
+	}
+	lv, err := space.ParseLevel(*level)
+	if err != nil {
+		return err
+	}
+	w, ok := space.Fit(box, lv)
+	if !ok {
+		return fmt.Errorf("-bbox %s: no one zone holds the box: export it a zone at a time", *bbox)
+	}
+	if *align != "" {
+		to, err := space.ParseLevel(*align)
+		if err != nil {
+			return err
+		}
+		w = export.Align(w, to)
+	}
+	db, err := openDB(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	v, err := version(ctx, db.Repository(), *ref)
+	if err != nil {
+		return err
+	}
+	r, err := db.Reader(ctx, v)
+	if err != nil {
+		return err
+	}
+	src, err := export.New(ctx, r, pos[1], w, &export.Options{Variable: *variable})
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	err = cog.Write(ctx, cog.NewFileOutput(f), src.Spec(), src)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(*out)
+		return err
+	}
+	levels := make([]string, 1+len(src.Levels())) // full resolution, then the overviews
+	for i := range levels {
+		levels[i] = src.Window(i).Level.String()
+	}
+	_, err = fmt.Fprintf(stdout, "%s  EPSG:%d  %d x %d  %s\n", *out, src.Spec().EPSG, w.Rows, w.Cols, strings.Join(levels, " "))
+	return err
 }
 
 func history(ctx context.Context, args []string, stdout, stderr io.Writer) error {
