@@ -1,0 +1,60 @@
+name: wasm-size
+
+# The gzipped size of the Worker's WASM, as worker/build.sh reports it. It grows
+# with what the Worker imports, and a Worker's script has a size limit, so it is
+# recorded on main, on each tag and in each release's notes. A pull request's
+# run shows what the pull request would make it.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  # The notes need a release: a bare tag gets the size in its run's summary.
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    outputs:
+      line: ${{ steps.size.outputs.line }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - id: size
+        shell: bash
+        run: |
+          out=$(worker/build.sh)
+          echo "$out"
+          re='build/app\.wasm: ([0-9]+) bytes \(([0-9]+) bytes gzipped\)'
+          [[ $out =~ $re ]] || { echo "no size in worker/build.sh's output" >&2; exit 1; }
+          line="WASM size: ${BASH_REMATCH[2]} bytes gzipped (${BASH_REMATCH[1]} raw), from worker/build.sh at ${GITHUB_SHA::7} with $(go env GOVERSION)"
+          echo "line=$line" >> "$GITHUB_OUTPUT"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=WASM size::$line"
+
+  release-notes:
+    # Adds the size to the end of the release's notes, replacing a line an
+    # earlier run added.
+    if: github.event_name == 'release'
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+      LINE: ${{ needs.measure.outputs.line }}
+    steps:
+      - shell: bash
+        run: |
+          notes=$(gh release view "$TAG" --json body --jq .body | tr -d '\r')
+          notes=$(grep -v '^WASM size: ' <<< "$notes" || true)
+          if [ -n "$notes" ]; then notes+=$'\n\n'; fi
+          printf '%s%s\n' "$notes" "$LINE" | gh release edit "$TAG" --notes-file -
