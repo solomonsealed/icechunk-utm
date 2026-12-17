@@ -12,6 +12,7 @@ tools themselves when they are available.
 | icechunk-python committing on top, and Go reading that and writing on top of it | icechunk-python | Live, `UTM_PYTHON` | Passes |
 | CTrees' public biomass across the 20\|21 strip edge | Its Icechunk repository on S3 | Live, `UTM_LIVE` | Passes: see below |
 | A Go-written repository across the 32\|33 edge: the conventions, `multiscales` as overviews, scale and fill, Blosc chunks, and the value at a cell centre at every level | GDAL 3.13.4's Zarr driver on a plain Zarr copy, and GDAL 3.14's Icechunk driver on the repository itself | Live, `UTM_GDAL`, in CI | 16 cells in both zones match Go's, through both drivers. 3.14 is checked against its nightly build, 3.14.0beta1 |
+| COGs from `export`: a window north and one south of the equator, each with four overviews | GDAL 3.13.4: `validate_cloud_optimized_geotiff.py --full-check`, `gdalinfo`, `gdal_translate`, `gdallocationinfo` | Live, `UTM_GDAL`, in CI | Valid COGs, labelled EPSG:32633 and EPSG:32733, with the window's transform, nodata, scale and unit. Every value at every level is the bytes Go's `Read` returns, and the centre cell is where Go puts it |
 
 The live CTrees test reads two time steps of a box at 60°W into a `(time, y, x)`
 layer at 100 m, in one commit, and rebuilds overviews. Each zone samples the

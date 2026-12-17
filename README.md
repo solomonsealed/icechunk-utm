@@ -14,8 +14,8 @@ It sits on [icechunk-go](https://github.com/solomonsealed/icechunk-go),
 [SPEC.md](SPEC.md). It comes from `utm`, a Rust build of the same idea that isn't
 public yet.
 
-**Status:** the core works and is tested: the grid, updates, reads, mosaics, kernels
-and overviews. There is no CLI, COG or point-cloud source, COG export or Worker
+**Status:** the core works and is tested: the grid, updates, reads, mosaics, kernels,
+overviews and COG export. There is no CLI, COG or point-cloud source or Worker
 service yet. See [Not here yet](#not-here-yet).
 
 ## Quick start
@@ -83,6 +83,7 @@ is seamless across zones.
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
+| `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
 
@@ -120,7 +121,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 | Missing | Why | What it needs |
 | --- | --- | --- |
-| COG and point-cloud sources, COG export | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
+| COG and point-cloud sources | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
 | A CLI | Not part of the core | |
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
@@ -138,6 +139,11 @@ Other things to know:
   the limit and fails rather than running out of memory.
 - A variable stored as int64 or uint64 passes through float64, so values past 2^53
   lose precision.
+- An export's overviews are the grid's own levels, so they stop at 1 km, and at the
+  last level the window's edges lie on: `export.Align` grows a window to whole
+  cells of a level. An export wider than about 512 km has a smallest overview wider
+  than one tile until geotiff-go can add levels below the ones a source supplies
+  ([geotiff-go#1](https://github.com/solomonsealed/geotiff-go/issues/1)).
 - `Create` stores manifest splitting rules, `DefaultSplitting`: each manifest of an
   array covers at most 64 × 64 chunks of `y` and `x`, so a commit rewrites only the
   squares it touched rather than every chunk reference of the array. A grid created

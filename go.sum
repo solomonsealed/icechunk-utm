@@ -2,6 +2,8 @@ github.com/google/flatbuffers v25.12.19+incompatible h1:haMV2JRRJCe1998HeW/p0X9U
 github.com/google/flatbuffers v25.12.19+incompatible/go.mod h1:1AeVuKshWv4vARoZatz6mlQ0JxURH0Kv5+zNeJKJCa8=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
+github.com/solomonsealed/geotiff-go v0.0.0-20261217063528-8124c5d74dd2 h1:X1guzS0jjes/Go2LwDcRV3ybtSfXPR8e5vwLl2t4gRQ=
+github.com/solomonsealed/geotiff-go v0.0.0-20261217063528-8124c5d74dd2/go.mod h1:P/GVnto8iEWnbonAwOsKqumWtmzfiC214/jB2SWtrW8=
 github.com/solomonsealed/geozarr-go v0.0.0-20261217060914-9b511744c939 h1:RfFvTHzhdCmsPAfOXL2Fetop96KDvCiiRvhLP/+eOOk=
 github.com/solomonsealed/geozarr-go v0.0.0-20261217060914-9b511744c939/go.mod h1:VGq5ijqRvTVcs12PmM0Y7tgzqkREvLEOrFDhicSGgy4=
 github.com/solomonsealed/icechunk-go v0.2.0 h1:O0V+FAW5Djyo8QHkMQYNblm53elSGRihBTceYk6e06k=
