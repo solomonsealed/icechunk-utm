@@ -74,6 +74,62 @@ func TestCreateAndOpen(t *testing.T) {
 	}
 }
 
+func TestOpenReader(t *testing.T) {
+	st := storage.NewMemory(nil)
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := icechunk.AtBranch("main")
+	before, err := OpenReader(ctx, st, nil, main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := before.SnapshotID()
+
+	// Simulate a future grid version on main while retaining the old snapshot.
+	w, err := db.repo.WritableSession(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetMetadata(ctx, "/", fmt.Appendf(nil, `{"zarr_format":3,"node_type":"group","attributes":{"utm:grid":{"version":%d}}}`, space.GridVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := w.Commit(ctx, "upgrade grid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, v := range []icechunk.Version{main, icechunk.AtSnapshot(bad)} {
+		if _, err := OpenReader(ctx, st, nil, v); !errors.Is(err, ErrNotGrid) {
+			t.Errorf("open %s: got %v, want ErrNotGrid", v, err)
+		}
+	}
+	after, err := OpenReader(ctx, st, nil, icechunk.AtSnapshot(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*Reader{before, after} {
+		if r.SnapshotID() != old {
+			t.Errorf("reader snapshot = %s, want %s", r.SnapshotID(), old)
+		}
+		for si, err := range r.Ancestry(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if si.ID != old {
+				t.Errorf("reader ancestry starts at %s, want %s", si.ID, old)
+			}
+			break
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := OpenReader(canceled, st, nil, icechunk.AtSnapshot(old)); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled open: got %v, want context.Canceled", err)
+	}
+}
+
 func TestCreateSplitsManifests(t *testing.T) {
 	db := newDB(t)
 	cfg, err := db.repo.Config(ctx)

@@ -125,18 +125,25 @@ func Open(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*DB,
 	if err != nil {
 		return nil, err
 	}
+	if err := checkGrid(s); err != nil {
+		return nil, err
+	}
+	return &DB{repo: repo, Branch: "main"}, nil
+}
+
+func checkGrid(s *icechunk.Session) error {
 	attrs, err := s.Attributes("/")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNotGrid, err)
+		return fmt.Errorf("%w: %v", ErrNotGrid, err)
 	}
 	g, ok := attrs[gridAttr].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("%w: no %s attribute", ErrNotGrid, gridAttr)
+		return fmt.Errorf("%w: no %s attribute", ErrNotGrid, gridAttr)
 	}
-	if v, ok := toFloat(g["version"]); !ok || int(v) != space.GridVersion {
-		return nil, fmt.Errorf("%w: version %v", ErrNotGrid, g["version"])
+	if v, ok := toFloat(g["version"]); !ok || v != space.GridVersion {
+		return fmt.Errorf("%w: version %v", ErrNotGrid, g["version"])
 	}
-	return &DB{repo: repo, Branch: "main"}, nil
+	return nil
 }
 
 // Repository returns the underlying repository.
