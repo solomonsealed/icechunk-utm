@@ -3,6 +3,7 @@ module github.com/solomonsealed/icechunk-utm
 go 1.26
 
 require (
+	github.com/solomonsealed/geotiff-go v0.0.0-20261217063528-8124c5d74dd2
 	github.com/solomonsealed/geozarr-go v0.0.0-20261217060914-9b511744c939
 	github.com/solomonsealed/icechunk-go v0.2.0
 	github.com/solomonsealed/zarr-go v0.1.0

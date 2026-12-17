@@ -114,7 +114,7 @@ func (r *Reader) Read(ctx context.Context, layer string, box space.Box, level sp
 	return out, nil
 }
 
-func (r *Reader) open(l *layerInfo, z space.Zone, lv space.Level, variable string) (*zarr.Array, *codec, error) {
+func (r *Reader) open(ctx context.Context, l *layerInfo, z space.Zone, lv space.Level, variable string) (*zarr.Array, *codec, error) {
 	if !l.hasZone(z) {
 		return nil, nil, fmt.Errorf("%w: %s in %q", ErrZone, z, l.Name)
 	}
@@ -125,12 +125,24 @@ func (r *Reader) open(l *layerInfo, z space.Zone, lv space.Level, variable strin
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := icezarr.OpenArray(context.Background(), r.s, arrayPath(z, l.Name, lv, v.Name), nil)
+	a, err := icezarr.OpenArray(ctx, r.s, arrayPath(z, l.Name, lv, v.Name), nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	c, err := newCodec(a)
 	return a, c, err
+}
+
+// Array opens a variable's array at one level of one zone, for what a Piece
+// doesn't carry: its data type, fill value and CF attributes. The variable
+// defaults to the layer's own.
+func (r *Reader) Array(ctx context.Context, layer string, z space.Zone, lv space.Level, variable string) (*zarr.Array, error) {
+	l, err := r.layer(layer)
+	if err != nil {
+		return nil, err
+	}
+	a, _, err := r.open(ctx, l, z, lv, variable)
+	return a, err
 }
 
 // ReadWindow returns the cells of a window. Absent chunks read as no data.
@@ -152,7 +164,7 @@ func (r *Reader) ReadWindow(ctx context.Context, layer string, w space.Window, o
 	if w.Rows*w.Cols > uint64(limit) {
 		return nil, fmt.Errorf("%w: a read of %d × %d cells", ErrTooLarge, w.Rows, w.Cols)
 	}
-	a, c, err := r.open(l, w.Zone, w.Level, opts.Variable)
+	a, c, err := r.open(ctx, l, w.Zone, w.Level, opts.Variable)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +267,7 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 		if !some {
 			continue
 		}
-		a, c, err := r.open(l, w.Zone, level, v.Name)
+		a, c, err := r.open(ctx, l, w.Zone, level, v.Name)
 		if err != nil {
 			return nil, err
 		}
