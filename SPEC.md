@@ -44,11 +44,17 @@ The grid is fixed before any data is written, and recorded in the root's
 /                              utm:grid (version, ladder, chunk, overlap_m, frame, epoch)
 /layers/elevation              utm:layer: the layer's contract
 /34                            zone group: proj:code
-/34/elevation                  the layer in this zone: multiscales, spatial:, proj:
+/34/elevation                  the layer in this zone: multiscales, spatial:, proj:, utm:ingest
 /34/elevation/25m              level group: one self-describing dataset
 /34/elevation/25m/elevation    variable: (y, x), (time, y, x) or (band, y, x)
 /34/elevation/25m/count        a layer can hold several variables on one lattice
 /34/elevation/50m/elevation    overview
+```
+
+Beside Icechunk's own objects, under the same root:
+
+```txt
+sources/<source>/<hash>.lock.json   a lock an ingest read: <hash> is the hex SHA-256 of its bytes
 ```
 
 - **Attributes on each variable:** `zarr_conventions`, `proj:code`,
@@ -80,6 +86,13 @@ The grid is fixed before any data is written, and recorded in the root's
    least half of them are (`mean`, `mode`) or any is (`sum`).
 6. Commit metadata stays under 4 KB. It stays in the `repo` object, which every
    commit rewrites. Lock files and ingest plans are objects of their own.
+7. A bulk ingest commits once per zone. The commit also sets the source's entry in
+   `utm:ingest` on the layer's group in that zone, which chunk writes don't touch:
+   an object keyed by source name, each entry `{"lock": <hash>, "variable": <name>,
+   "at": <index before (y, x)>, "chunks": <written>}`. A rerun skips a zone whose
+   entry names the same lock, variable and index. Once every zone is done, the tip
+   is tagged `ingest/<source>/<YYYY-MM-DD>`. A release is tagged `v<YYYY.MM>` once
+   overviews are rebuilt after it. Readers and exports pin a tag or snapshot.
 
 Commit metadata keys:
 
@@ -91,3 +104,5 @@ Commit metadata keys:
 | `utm:service` | What ran the job, such as `icechunk-utm-worker/0` |
 | `utm:overviews_of` | The layer an overview commit rebuilt |
 | `utm:overviews_base` | The snapshot those overviews reflect |
+| `utm:ingest` | The source an ingest commit loaded into one zone |
+| `utm:lock` | The hash of that source's lock, never the lock itself |

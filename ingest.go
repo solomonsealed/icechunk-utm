@@ -1,0 +1,381 @@
+package utmdb
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/storage"
+	"github.com/solomonsealed/icechunk-utm/space"
+)
+
+const (
+	// ingestAttr is the per-zone state on a layer's group in a zone.
+	ingestAttr = "utm:ingest"
+	// ingestKey and lockKey are the commit metadata of an ingest's commits.
+	ingestKey = "utm:ingest"
+	lockKey   = "utm:lock"
+)
+
+// IngestOptions describes an ingest. Source and Lock are required.
+type IngestOptions struct {
+	// Source names the source, path-safe as layer names are, such as
+	// copernicus-dem-30.
+	Source string
+	// Lock pins exactly what the source is, as JSON: its files and their
+	// checksums, say. It is stored once, as an object of its own at
+	// LockKey(Source, hash), where hash is the hex SHA-256 of its bytes. Each
+	// zone's state and commit name it by that hash, so a rerun with the same
+	// lock skips the zones it finished.
+	Lock []byte
+	// Zones limits the ingest to some zones. Otherwise it is every zone the
+	// source's bounds reach, each of which the layer has to use.
+	Zones []space.Zone
+	// ZoneConcurrency is the zones ingested at once, 1 if zero. Each commits on
+	// its own, so different zones never conflict.
+	ZoneConcurrency int
+	// Concurrency is the chunks worked on at once in a zone, 1 if zero.
+	Concurrency int
+	// Tag is cut at the branch's tip once every zone is done:
+	// ingest/<Source>/<date>, with today's date in UTC, if empty.
+	Tag string
+}
+
+// An IngestResult says what an ingest did.
+type IngestResult struct {
+	// Lock is the lock's hash: the hex SHA-256 of its bytes.
+	Lock string
+	// Snapshots are the zones this run committed, one commit each.
+	Snapshots map[space.Zone]icechunk.SnapshotID
+	// Chunks counts the chunks written per zone.
+	Chunks map[space.Zone]int
+	// Skipped are the zones whose state already named the lock.
+	Skipped []space.Zone
+	// Tag is the tag cut once every zone was done, and Tagged the snapshot it
+	// points at. Both are zero if the ingest didn't finish.
+	Tag    string
+	Tagged icechunk.SnapshotID
+}
+
+// ingestState is what a zone's state says of one source: the lock it was
+// ingested from, and where to.
+type ingestState struct {
+	Lock     string   `json:"lock"`
+	Variable string   `json:"variable"`
+	At       []uint64 `json:"at,omitempty"`
+	Chunks   int      `json:"chunks"`
+}
+
+func (st ingestState) same(o ingestState) bool {
+	return st.Lock == o.Lock && st.Variable == o.Variable && slices.Equal(st.At, o.At)
+}
+
+// LockKey returns where a source's lock is stored, relative to the
+// repository's root: sources/<source>/<hash>.lock.json.
+func LockKey(source, hash string) string {
+	return fmt.Sprintf("sources/%s/%s.lock.json", source, hash)
+}
+
+// Ingest loads a source into a layer natively, one commit per zone, a few
+// zones at once. Update commits once across every zone it touches, which suits
+// jobs but not a global source: here a crash loses at most the zones in
+// progress.
+//
+// Each zone's commit also records, on the layer's group in that zone (which
+// chunk writes don't touch), the state of the ingest: the source's lock hash,
+// its variable and index. A rerun skips the zones whose state names the same
+// lock, so a failed ingest resumes where it stopped. The lock itself is an
+// object of its own, and commit metadata holds only its hash: every commit
+// rewrites the repo object, which keeps all of it.
+//
+// Once every zone is done, Ingest tags the branch's tip. Overviews aren't
+// touched: rebuild them with RebuildOverviews, then cut a release tag such as
+// v2026.12 at that commit.
+func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*IngestResult, error) {
+	if opts == nil || opts.Source == "" || len(opts.Lock) == 0 {
+		return nil, errors.New("utmdb: an ingest needs a source and its lock")
+	}
+	if !layerName.MatchString(opts.Source) {
+		return nil, fmt.Errorf("utmdb: source name %q", opts.Source)
+	}
+	if !json.Valid(opts.Lock) {
+		return nil, fmt.Errorf("utmdb: the lock of %q isn't JSON", opts.Source)
+	}
+	sum := sha256.Sum256(opts.Lock)
+	hash := hex.EncodeToString(sum[:])
+	res := &IngestResult{Lock: hash, Snapshots: map[space.Zone]icechunk.SnapshotID{}, Chunks: map[space.Zone]int{}}
+
+	// Plan from the tip: the zones the source reaches, and those already done.
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch(db.Branch))
+	if err != nil {
+		return nil, err
+	}
+	l, err := loadLayer(s, p.Layer)
+	if err != nil {
+		return nil, err
+	}
+	u, err := newPatchRun(s, l, p, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := u.plan(ctx); err != nil {
+		return nil, err
+	}
+	want := ingestState{Lock: hash, Variable: u.variable, At: p.At}
+	var todo []space.Window
+	for _, w := range u.windows {
+		if opts.Zones != nil && !slices.Contains(opts.Zones, w.Zone) {
+			continue
+		}
+		if !l.hasZone(w.Zone) {
+			return nil, fmt.Errorf("%w: the source reaches %s, which %q doesn't use (or limit IngestOptions.Zones)", ErrZone, w.Zone, l.Name)
+		}
+		if st, err := zoneState(s, l.Name, w.Zone, opts.Source); err != nil {
+			return nil, err
+		} else if st.same(want) {
+			res.Skipped = append(res.Skipped, w.Zone)
+			continue
+		}
+		todo = append(todo, w)
+	}
+	slices.Sort(res.Skipped)
+	slices.SortFunc(todo, func(a, b space.Window) int { return int(a.Zone) - int(b.Zone) })
+
+	// The lock first, so every state names a lock that exists.
+	if err := db.putLock(ctx, LockKey(opts.Source, hash), opts.Lock); err != nil {
+		return nil, err
+	}
+	if err := db.ingestZones(ctx, p, opts, want, todo, res); err != nil {
+		return res, err
+	}
+
+	tag := opts.Tag
+	if tag == "" {
+		tag = fmt.Sprintf("ingest/%s/%s", opts.Source, time.Now().UTC().Format(time.DateOnly))
+	}
+	tip, err := db.repo.LookupBranch(ctx, db.Branch)
+	if err != nil {
+		return res, err
+	}
+	err = db.repo.CreateTag(ctx, tag, tip)
+	if errors.Is(err, icechunk.ErrAlreadyExists) {
+		// A rerun of a finished ingest: the tag stands if it marks this one.
+		if tip, err = db.repo.LookupTag(ctx, tag); err == nil {
+			err = db.checkTag(ctx, tag, tip, l.Name, opts.Source, want, todo, res.Skipped)
+		}
+	}
+	if err != nil {
+		return res, err
+	}
+	res.Tag, res.Tagged = tag, tip
+	return res, nil
+}
+
+// putLock stores a lock unless it is there. Its key holds its hash, so an
+// object already at the key is the same lock.
+func (db *DB) putLock(ctx context.Context, key string, lock []byte) error {
+	w, ok := db.repo.Storage().(storage.Writer)
+	if !ok {
+		return fmt.Errorf("utmdb: can't store %s: %w", key, icechunk.ErrReadOnlyStorage)
+	}
+	old, err := w.Get(ctx, key, nil)
+	switch {
+	case err == nil:
+		if !bytes.Equal(old, lock) {
+			return fmt.Errorf("utmdb: %s holds something else", key)
+		}
+		return nil
+	case !errors.Is(err, storage.ErrNotFound):
+		return err
+	}
+	_, err = w.Put(ctx, key, lock, nil)
+	return err
+}
+
+// ingestZones ingests zones a few at a time. The first failure stops the
+// rest, and zones already committed stay committed.
+func (db *DB) ingestZones(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, todo []space.Window, res *IngestResult) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var mu sync.Mutex
+	zones := make(chan space.Window)
+	var wg sync.WaitGroup
+	for range max(opts.ZoneConcurrency, 1) {
+		wg.Go(func() {
+			for w := range zones {
+				if ctx.Err() != nil {
+					continue
+				}
+				id, chunks, skipped, err := db.ingestZone(ctx, p, opts, want, w)
+				if err != nil {
+					cancel(fmt.Errorf("utmdb: ingest of %s, zone %s: %w", opts.Source, w.Zone, err))
+					continue
+				}
+				mu.Lock()
+				if skipped {
+					res.Skipped = append(res.Skipped, w.Zone)
+				} else {
+					res.Snapshots[w.Zone], res.Chunks[w.Zone] = id, chunks
+				}
+				mu.Unlock()
+			}
+		})
+	}
+send:
+	for _, w := range todo {
+		select {
+		case zones <- w:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(zones)
+	wg.Wait()
+	slices.Sort(res.Skipped)
+	return context.Cause(ctx)
+}
+
+// ingestZone writes one zone's window and its state in one commit, re-running
+// from the new tip after a conflict. It skips a zone another run finished.
+func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, w space.Window) (icechunk.SnapshotID, int, bool, error) {
+	for attempt := 1; ; attempt++ {
+		id, chunks, skipped, err := db.ingestZoneOnce(ctx, p, opts, want, w)
+		if err == nil || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
+			return id, chunks, skipped, err
+		}
+		if err := backoff(ctx, attempt); err != nil {
+			return icechunk.SnapshotID{}, 0, false, err
+		}
+	}
+}
+
+func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, w space.Window) (icechunk.SnapshotID, int, bool, error) {
+	s, err := db.repo.WritableSession(ctx, db.Branch)
+	if err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	l, err := loadLayer(s, p.Layer)
+	if err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	if st, err := zoneState(s, l.Name, w.Zone, opts.Source); err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	} else if st.same(want) {
+		return icechunk.SnapshotID{}, 0, true, nil
+	}
+	r := &Result{Chunks: map[space.Zone]int{}}
+	u, err := newPatchRun(s, l, p, r)
+	if err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	u.windows = []space.Window{w}
+	if err := u.run(ctx, opts.Concurrency); err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	chunks := r.Chunks[w.Zone]
+	st := want
+	st.Chunks = chunks
+	if err := setZoneState(ctx, s, l.Name, w.Zone, opts.Source, st); err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	md := map[string]any{ingestKey: opts.Source, lockKey: want.Lock}
+	if p.AssumeFrame != "" {
+		md[assumedKey] = []string{p.AssumeFrame}
+	}
+	if raw, err := json.Marshal(md); err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	} else if len(raw) > maxMetadata {
+		return icechunk.SnapshotID{}, 0, false, fmt.Errorf("%w: %d bytes, over %d", ErrMetadata, len(raw), maxMetadata)
+	}
+	msg := fmt.Sprintf("ingest %s into %s, zone %s: %d chunks", opts.Source, l.Name, w.Zone, chunks)
+	id, err := s.Commit(ctx, msg, &icechunk.CommitOptions{Rebase: true, Metadata: md})
+	return id, chunks, false, err
+}
+
+// zoneState returns what a zone's state says of a source: zero if nothing.
+func zoneState(s *icechunk.Session, layer string, z space.Zone, source string) (ingestState, error) {
+	attrs, err := s.Attributes(fmt.Sprintf("/%s/%s", z, layer))
+	if err != nil {
+		return ingestState{}, err
+	}
+	raw, err := json.Marshal(attrs[ingestAttr])
+	if err != nil {
+		return ingestState{}, err
+	}
+	var states map[string]ingestState
+	if err := json.Unmarshal(raw, &states); err != nil {
+		return ingestState{}, fmt.Errorf("utmdb: %s of %s in zone %s: %w", ingestAttr, layer, z, err)
+	}
+	return states[source], nil
+}
+
+// setZoneState sets a source's entry in a zone's state, keeping every other
+// attribute of the layer's group in that zone as it is.
+func setZoneState(ctx context.Context, s *icechunk.Session, layer string, z space.Zone, source string, st ingestState) error {
+	path := fmt.Sprintf("/%s/%s", z, layer)
+	n, err := s.Node(path)
+	if err != nil {
+		return err
+	}
+	var doc, attrs map[string]json.RawMessage
+	if err := json.Unmarshal(n.ZarrMetadata, &doc); err != nil {
+		return err
+	}
+	if raw, ok := doc["attributes"]; ok {
+		if err := json.Unmarshal(raw, &attrs); err != nil {
+			return err
+		}
+	}
+	if attrs == nil {
+		attrs = map[string]json.RawMessage{}
+	}
+	states := map[string]ingestState{}
+	if raw, ok := attrs[ingestAttr]; ok {
+		if err := json.Unmarshal(raw, &states); err != nil {
+			return fmt.Errorf("utmdb: %s of %s in zone %s: %w", ingestAttr, layer, z, err)
+		}
+	}
+	states[source] = st
+	if attrs[ingestAttr], err = json.Marshal(states); err != nil {
+		return err
+	}
+	if doc["attributes"], err = json.Marshal(attrs); err != nil {
+		return err
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	return s.SetMetadata(ctx, path, b)
+}
+
+// checkTag checks that an existing tag marks this ingest done: every zone it
+// covers names the lock there.
+func (db *DB) checkTag(ctx context.Context, tag string, id icechunk.SnapshotID, layer, source string, want ingestState, todo []space.Window, skipped []space.Zone) error {
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtSnapshot(id))
+	if err != nil {
+		return err
+	}
+	zones := slices.Clone(skipped)
+	for _, w := range todo {
+		zones = append(zones, w.Zone)
+	}
+	for _, z := range zones {
+		st, err := zoneState(s, layer, z, source)
+		if err != nil {
+			return err
+		}
+		if !st.same(want) {
+			return fmt.Errorf("utmdb: tag %s exists, and marks another ingest of %s in zone %s: %w", tag, source, z, icechunk.ErrAlreadyExists)
+		}
+	}
+	return nil
+}
