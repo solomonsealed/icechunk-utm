@@ -61,14 +61,29 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
-      - run: UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -v 2>&1 | tail -20
+      # The whole log goes to an artifact, and a summary of it, with the versions
+      # used, the counts and the first failure, to the run's page.
+      - id: compare
+        run: set -o pipefail; UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -run StandardReaders -v 2>&1 | tee consistency.log
         shell: bash
+      - if: always()
+        run: python3 -I consistency/summary.py consistency.log "Python and PROJ" "$OUTCOME" "runner=$ImageOS $ImageVersion" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.compare.outcome }}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: consistency
+          path: consistency.log
+          if-no-files-found: ignore
 
   gdal:
     # GDAL reads what Go writes: the conventions, multiscales as overviews, and
     # Blosc chunks. The release reads a plain Zarr copy. The nightly build also
     # opens the repository through its Icechunk driver when it has one, and is
-    # allowed to fail, since master can break for reasons of its own.
+    # allowed to fail, since master can break for reasons of its own: its job
+    # then fails with a warning, without failing the run.
     strategy:
       fail-fast: false
       matrix:
@@ -76,9 +91,30 @@ jobs:
     runs-on: ubuntu-latest
     container: ghcr.io/osgeo/gdal:${{ matrix.image }}
     continue-on-error: ${{ matrix.image == 'ubuntu-full-latest' }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      GATE: ${{ matrix.image == 'ubuntu-full-latest' && 'advisory' || 'required' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: UTM_GDAL=1 go test ./consistency/ -run GDAL -v
+      # As in consistency, for each image.
+      - id: compare
+        run: set -o pipefail; UTM_GDAL=1 go test ./consistency/ -run GDAL -v 2>&1 | tee "gdal-$IMAGE.log"
+        shell: bash
+      - if: always()
+        run: python3 -I consistency/summary.py "gdal-$IMAGE.log" "GDAL $IMAGE ($GATE)" "$OUTCOME" "image=ghcr.io/osgeo/gdal:$IMAGE" "runner=$RUNNER" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.compare.outcome }}
+          RUNNER: ${{ runner.os }} ${{ runner.arch }}
+      - if: failure() && env.GATE == 'advisory'
+        run: echo "::warning title=GDAL $IMAGE ($GATE)::failed. The job's summary has the first failure, and the gdal-$IMAGE artifact the whole log."
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gdal-${{ matrix.image }}
+          path: gdal-${{ matrix.image }}.log
+          if-no-files-found: ignore

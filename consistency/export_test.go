@@ -30,7 +30,7 @@ func TestGDALExport(t *testing.T) {
 	if os.Getenv("UTM_GDAL") == "" {
 		t.Skip("set UTM_GDAL=1 with GDAL 3.13 or later on the PATH")
 	}
-	t.Log(strings.TrimSpace(gdal(t, "gdalinfo", "--version")))
+	gdalVersions(t)
 
 	db, err := utmdb.Create(ctx, storage.NewMemory(nil), nil)
 	if err != nil {
@@ -150,6 +150,7 @@ func checkExport(t *testing.T, r *utmdb.Reader, src *export.Source, l utmdb.Laye
 		t.Fatalf("%d overviews, want %d", len(band.Overviews), len(levels))
 	}
 
+	cells := 0
 	for i := range 1 + len(levels) {
 		lw := src.Window(i)
 		if i > 0 && band.Overviews[i-1].Size != [2]int{int(lw.Cols), int(lw.Rows)} {
@@ -174,6 +175,7 @@ func checkExport(t *testing.T, r *utmdb.Reader, src *export.Source, l utmdb.Laye
 		if !bytes.Equal(got, p.Values.Data) {
 			t.Errorf("level %d (%s): GDAL reads other values than Go", i, lw.Level)
 		}
+		cells += int(lw.Rows * lw.Cols)
 
 		// Where the level is: the centre cell, found by its coordinates.
 		c := space.Window{Zone: lw.Zone, Level: lw.Level, Row: lw.Row + lw.Rows/2, Col: lw.Col + lw.Cols/2, Rows: 1, Cols: 1}
@@ -202,5 +204,6 @@ func checkExport(t *testing.T, r *utmdb.Reader, src *export.Source, l utmdb.Laye
 			t.Errorf("level %d at (%g, %g): GDAL reads %g, Go %g", i, x, y+offset, v, want)
 		}
 	}
-	t.Logf("%s: %d levels, every value as Go reads it", filepath.Base(path), 1+len(levels))
+	t.Attr("levels", strconv.Itoa(1+len(levels)))
+	t.Attr("cells", strconv.Itoa(cells))
 }

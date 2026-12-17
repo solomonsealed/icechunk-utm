@@ -2,16 +2,37 @@
 as the oracle for where cells are. Run by readers_test.go when UTM_PYTHON is set.
 
     python consistency/check_repo.py <repo> <manifest.json>
+    python consistency/check_repo.py --versions
 """
 import json
+import platform
 import sys
 
 import icechunk
 import numpy as np
 import pyproj
-import rioxarray  # noqa: F401
+import rasterio
+import rioxarray
 import xarray as xr
 import zarr
+
+
+def versions():
+    """Python, the PROJ pyproj places cells with, the GDAL and PROJ rioxarray reads
+    the CRS with through rasterio, and the packages."""
+    return [
+        ("python", platform.python_version()),
+        ("proj", pyproj.proj_version_str),
+        ("rasterio-gdal", rasterio.__gdal_version__),
+        ("rasterio-proj", rasterio.__proj_version__),
+        ("icechunk", icechunk.__version__),
+        ("numpy", np.__version__),
+        ("pyproj", pyproj.__version__),
+        ("rasterio", rasterio.__version__),
+        ("rioxarray", rioxarray.__version__),
+        ("xarray", xr.__version__),
+        ("zarr", zarr.__version__),
+    ]
 
 
 def surface(lon, lat):
@@ -84,8 +105,11 @@ def main(repo_path, manifest_path):
     arr = zarr.open_array(s.store, path=w["path"], mode="r+")
     arr[w["row"], w["col"]] = w["stored"]
     s.commit("written by icechunk-python")
-    print(f"python: {len(manifest['windows'])} windows, {checked} cells checked against PROJ")
+    print(json.dumps({"cells": checked}))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    if sys.argv[1:] == ["--versions"]:
+        print(json.dumps(versions()))
+    else:
+        main(sys.argv[1], sys.argv[2])

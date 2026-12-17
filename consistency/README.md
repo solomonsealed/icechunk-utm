@@ -45,6 +45,14 @@ UTM_LIVE=1 go test ./consistency/ -run Copernicus -v # reads Copernicus DEM tile
 UTM_GDAL=1 go test ./consistency/ -run GDAL -v       # needs GDAL 3.13 or later on the PATH
 ```
 
+In CI, the `consistency` job and each `gdal` image keep the whole log as an
+artifact, and [summary.py](summary.py) puts on the run's page the result, what
+each test recorded with `t.Attr` (the versions of Python, PROJ and GDAL it used
+and how much it compared) and the first failure. A log that stops early is
+reported as incomplete. The `ubuntu-full-3.13.4` image is required, and GDAL's
+nightly `ubuntu-full-latest` advisory: its job can fail, with a warning, while
+the run passes.
+
 To re-record, with GDAL's `gdalwarp`, `gdaladdo` and `gdal_translate` on the PATH:
 
 ```sh

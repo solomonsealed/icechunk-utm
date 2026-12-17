@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	geozarr "github.com/solomonsealed/geozarr-go"
@@ -58,6 +59,19 @@ func TestStandardReaders(t *testing.T) {
 	if python == "" {
 		t.Skip("set UTM_PYTHON to a Python with consistency/requirements.txt")
 	}
+	// The versions of what reads, for the record.
+	out, err := exec.Command(python, "-I", "check_repo.py", "--versions").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var versions [][2]string
+	if err := json.Unmarshal([]byte(lastLine(out)), &versions); err != nil {
+		t.Fatalf("check_repo.py --versions: %v\n%s", err, out)
+	}
+	for _, v := range versions {
+		t.Attr(v[0], v[1])
+	}
+
 	dir := t.TempDir()
 	st := storage.NewLocal(filepath.Join(dir, "repo"))
 	db, err := utmdb.Create(ctx, st, nil)
@@ -128,6 +142,7 @@ func TestStandardReaders(t *testing.T) {
 	for _, w := range space.Cover(series, space.M100) {
 		windows = append(windows, newEntry("series", "series", w, &tm, 0.051))
 	}
+	t.Attr("windows", strconv.Itoa(len(windows)))
 
 	const row, col = 123_456, 16_000
 	raw, err := json.Marshal(map[string]any{
@@ -141,11 +156,15 @@ func TestStandardReaders(t *testing.T) {
 	if err := os.WriteFile(manifest, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(python, "-I", "check_repo.py", filepath.Join(dir, "repo"), manifest).CombinedOutput()
+	out, err = exec.Command(python, "-I", "check_repo.py", filepath.Join(dir, "repo"), manifest).CombinedOutput()
 	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+		t.Fatalf("check_repo.py: %s (%v)\n%s", lastLine(out), err, out)
 	}
-	t.Logf("%s", lastLine(out))
+	var checked struct{ Cells int }
+	if err := json.Unmarshal([]byte(lastLine(out)), &checked); err != nil {
+		t.Fatalf("check_repo.py: %v\n%s", err, out)
+	}
+	t.Attr("cells", strconv.Itoa(checked.Cells))
 
 	// Go reads what icechunk-python committed, and writes on top of it.
 	again, err := utmdb.Open(ctx, st, nil)
