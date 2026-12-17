@@ -8,11 +8,19 @@ tools themselves when they are available.
 | Cell centres, lon/lat, scale factor, convergence in all 62 zones | PROJ, through pyproj | Recorded, `space` tests | 744 cells: worst 0.1 µm, scale within 3e-10, convergence within 1e-9° |
 | Bilinear and nearest warps | `gdalwarp -et 0` | Recorded, `warp` tests | Bilinear mean difference 0.0004 m, standard deviation 0.0005 m, on a surface spanning about 2 km |
 | Average and mode overviews, factors 2 and 5 | `gdaladdo` | Recorded, `overview` tests | Average within float32 rounding (1e-4), mode identical |
+| Copernicus DEM tiles through `cogsrc` and `source.Raster` into a 25 m layer, in both zones holding the ground beside a strip edge: one in the Alps, one at 70°N, where cells are 3" by 1" | `gdalwarp -r bilinear -et 0` | Recorded, on crops of the tiles; live, `UTM_LIVE` | 70°N: mean difference 0.0002 m, standard deviation 0.0015 m. Alps: mean 0.002 m, standard deviation 0.22 m: see below |
 | A Go-written repository, across every kind of boundary, including overviews and a time series | icechunk-python, xarray, rioxarray, with PROJ deciding where cells are | Live, `UTM_PYTHON` | 45 windows, 1.55 million cells within the storage step |
 | icechunk-python committing on top, and Go reading that and writing on top of it | icechunk-python | Live, `UTM_PYTHON` | Passes |
 | CTrees' public biomass across the 20\|21 strip edge | Its Icechunk repository on S3 | Live, `UTM_LIVE` | Passes: see below |
 | A Go-written repository across the 32\|33 edge: the conventions, `multiscales` as overviews, scale and fill, Blosc chunks, and the value at a cell centre at every level | GDAL 3.13.4's Zarr driver on a plain Zarr copy, and GDAL 3.14's Icechunk driver on the repository itself | Live, `UTM_GDAL`, in CI | 16 cells in both zones match Go's, through both drivers. 3.14 is checked against its nightly build, 3.14.0beta1 |
 | COGs from `export`: a window north and one south of the equator, each with four overviews | GDAL 3.13.4: `validate_cloud_optimized_geotiff.py --full-check`, `gdalinfo`, `gdal_translate`, `gdallocationinfo` | Live, `UTM_GDAL`, in CI | Valid COGs, labelled EPSG:32633 and EPSG:32733, with the window's transform, nodata, scale and unit. Every value at every level is the bytes Go's `Read` returns, and the centre cell is where Go puts it |
+
+In the Alps, 1" cells are 21 m east to west, narrower than the layer's. There
+`warp` averages bilinear samples across each cell, while gdalwarp widens its
+bilinear kernel, and the two differ by 0.22 m in a window rising 740 m. At
+20 m, where neither does, they differ by 0.002 m. The crops are © DLR e.V.
+2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under
+COPERNICUS by the European Union and ESA; all rights reserved.
 
 The live CTrees test reads two time steps of a box at 60°W into a `(time, y, x)`
 layer at 100 m, in one commit, and rebuilds overviews. Each zone samples the
@@ -33,6 +41,7 @@ go test ./...                         # replays recordings; no Python, network o
 python3.13 -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
 UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -run StandardReaders -v
 UTM_LIVE=1 go test ./consistency/ -run CTrees -v     # reads s3://ctrees-agb-100m-global
+UTM_LIVE=1 go test ./consistency/ -run Copernicus -v # reads Copernicus DEM tiles over HTTPS
 UTM_GDAL=1 go test ./consistency/ -run GDAL -v       # needs GDAL 3.13 or later on the PATH
 ```
 
@@ -44,13 +53,14 @@ reported as incomplete. The `ubuntu-full-3.13.4` image is required, and GDAL's
 nightly `ubuntu-full-latest` advisory: its job can fail, with a warning, while
 the run passes.
 
-To re-record, with GDAL's `gdalwarp` and `gdaladdo` on the PATH:
+To re-record, with GDAL's `gdalwarp`, `gdaladdo` and `gdal_translate` on the PATH:
 
 ```sh
 .venv/bin/python consistency/record.py proj
 .venv/bin/python consistency/record.py warp
 .venv/bin/python consistency/record.py overview
 .venv/bin/python consistency/record.py flags
+.venv/bin/python consistency/record.py copernicus  # reads the tiles over HTTPS, or from a directory given after it
 ```
 
 ## Not checked yet

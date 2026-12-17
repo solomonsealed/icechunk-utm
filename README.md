@@ -246,6 +246,15 @@ Other things to know:
   [issue 2524](https://github.com/earth-mover/icechunk/issues/2524) loses a rebasing
   session's writes once expiry drops its base snapshot.
 
+## Tests
+
+`./scripts/check` runs CI's offline checks from any working directory: gofmt,
+`go mod tidy -diff`, vet, the race suite with the replay of PROJ's, gdalwarp's and
+gdaladdo's recorded answers, and the `js/wasm` and `wasip1` builds. It sets
+`GOWORK=off`, so it tests the versions `go.mod` requires rather than a local
+workspace's, and it changes no files. The live checks against Python, CTrees and
+GDAL are in [consistency](consistency/README.md#running).
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).

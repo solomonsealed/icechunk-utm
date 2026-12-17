@@ -4,8 +4,10 @@
     python consistency/record.py warp      # warp_*.bin, warp.json (needs gdalwarp on the PATH)
     python consistency/record.py overview  # overview_*.bin, overview.json (needs gdaladdo)
     python consistency/record.py flags     # flags/: a repository, and a copy with a feature flag set
+    python consistency/record.py copernicus [dir]  # copernicus_*, copernicus.json (needs gdalwarp, gdal_translate)
 """
 import json
+import math
 import pathlib
 import random
 import shutil
@@ -155,5 +157,68 @@ def record_flags():
     print("flags recorded", repo.disabled_feature_flags())
 
 
+COPERNICUS = "https://copernicus-dem-30m.s3.amazonaws.com"
+
+
+def record_copernicus(tiles=None):
+    """Copernicus DEM tiles warped by gdalwarp onto a 25 m window in each zone holding the ground beside a strip edge.
+
+    Reads the tiles over HTTPS, or from a directory of them. Keeps a crop of each, written as the tiles are: a
+    COG of float32, Deflate with the floating-point predictor, PixelIsPoint. Each window's warp of the crop must
+    be the warp of the whole tile, within float32 rounding, so the crop holds everything gdalwarp reads.
+    """
+    level, c, size, margin = "25m", 25.0, 100, 3
+    meta = dict(url=COPERNICUS, cases=[])
+    for lat, lon, zones, centre in (
+        # Within the 5 km west of 12°E that zone 33 holds as overlap: the Dolomites, in 1" cells.
+        (46, 11, ("32", "33"), (11.97, 46.25)),
+        # Within the 5 km west of 24°E: Kvalsund, at 70°N, where tiles are 1200 × 3600 and cells 3" by 1".
+        (70, 23, ("34", "35"), (23.95, 70.5)),
+    ):
+        name = f"Copernicus_DSM_COG_10_N{lat:02d}_00_E{lon:03d}_00_DEM"
+        src = f"{tiles}/{name}.tif" if tiles else f"/vsicurl/{COPERNICUS}/{name}/{name}.tif"
+        tag = f"N{lat:02d}_E{lon:03d}"
+        case = dict(key=f"{name}/{name}.tif", crop=f"copernicus_{tag}.tif", targets=[])
+        west, south, east, north = 180, 90, -180, -90
+        with tempfile.TemporaryDirectory() as tmp:
+            def warp(path, zone, te):
+                dst = f"{tmp}/dst.tif"
+                subprocess.run(["gdalwarp", "-q", "-overwrite", "-t_srs", f"EPSG:{epsg(zone)}", "-te", *map(str, te), "-tr", str(c), str(c),
+                                "-r", "bilinear", "-et", "0", "-dstnodata", "nan", "-ot", "Float32", path, dst], check=True)
+                with rasterio.open(dst) as ds:
+                    assert ds.transform.a == c and ds.shape == (size, size)
+                    return ds.read(1)
+
+            warps = {}
+            for zone in zones:
+                crs = pyproj.CRS.from_epsg(epsg(zone))
+                x, y = pyproj.Transformer.from_crs(4326, crs, always_xy=True).transform(*centre)
+                x0, y1 = (math.floor(x / c) - size // 2) * c, (math.floor(y / c) + size // 2) * c
+                te = [x0, y1 - size * c, x0 + size * c, y1]
+                warps[zone] = te, warp(src, zone, te)
+                w, s, e, n = pyproj.Transformer.from_crs(crs, 4326, always_xy=True).transform_bounds(*te, densify_pts=21)
+                west, south, east, north = min(west, w), min(south, s), max(east, e), max(north, n)
+                file = f"copernicus_{tag}_{zone}.bin"
+                (OUT / file).write_bytes(warps[zone][1].astype("float32").tobytes())
+                case["targets"].append(dict(kernel="bilinear", zone=zone, level=level, x0=x0, y1=y1, size=size, file=file))
+            case["box"] = [west, south, east, north]
+
+            # The tile's cells under both windows, with a margin for the kernel.
+            with rasterio.open(src) as ds:
+                t = ds.transform
+                col0, row0 = math.floor((west - t.c) / t.a) - margin, math.floor((north - t.f) / t.e) - margin
+                col1, row1 = math.ceil((east - t.c) / t.a) + margin, math.ceil((south - t.f) / t.e) + margin
+            crop = OUT / case["crop"]
+            subprocess.run(["gdal_translate", "-q", "-srcwin", *map(str, (col0, row0, col1 - col0, row1 - row0)), "-of", "COG",
+                            "-co", "COMPRESS=DEFLATE", "-co", "PREDICTOR=FLOATING_POINT", "-co", "BLOCKSIZE=128", "-co", "OVERVIEWS=NONE",
+                            src, str(crop)], check=True)
+            for zone, (te, want) in warps.items():
+                assert np.allclose(warp(str(crop), zone, te), want, rtol=0, atol=1e-3, equal_nan=True), f"{tag}: the crop warps differently in zone {zone}"
+        meta["cases"].append(case)
+    (OUT / "copernicus.json").write_text(json.dumps(meta))
+    print("copernicus recorded", meta["cases"])
+
+
 if __name__ == "__main__":
-    {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags}[sys.argv[1]]()
+    {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags,
+     "copernicus": record_copernicus}[sys.argv[1]](*sys.argv[2:])
