@@ -28,8 +28,7 @@ func TestGDAL(t *testing.T) {
 	if os.Getenv("UTM_GDAL") == "" {
 		t.Skip("set UTM_GDAL=1 with GDAL 3.13 or later on the PATH")
 	}
-	version := strings.TrimSpace(gdal(t, "gdalinfo", "--version"))
-	t.Log(version)
+	version := gdalVersions(t)
 	if !atLeast(version, 3, 13) {
 		t.Fatalf("%s: the conventions and multiscales need GDAL 3.13 or later", version)
 	}
@@ -78,13 +77,15 @@ func TestGDAL(t *testing.T) {
 	for driver, root := range roots {
 		t.Run(driver, func(t *testing.T) {
 			subs := subdatasets(t, root)
-			checked := 0
+			arrays, checked := 0, 0
 			for _, l := range layers {
 				for _, w := range space.Cover(box, l.Native) {
+					arrays++
 					checked += checkArray(t, r, subs, l, w)
 				}
 			}
-			t.Logf("%d cells match Go's, across both zones and every level", checked)
+			t.Attr("arrays", strconv.Itoa(arrays))
+			t.Attr("cells", strconv.Itoa(checked))
 		})
 	}
 }
@@ -264,6 +265,20 @@ func gdal(t *testing.T, name string, args ...string) string {
 		t.Errorf("%s %s: GDAL warned:\n%s", name, strings.Join(args, " "), stderr.String())
 	}
 	return string(out)
+}
+
+// gdalVersions records the versions of GDAL and of the PROJ it runs with, and
+// returns GDAL's.
+func gdalVersions(t *testing.T) string {
+	t.Helper()
+	version := strings.TrimSpace(gdal(t, "gdalinfo", "--version"))
+	t.Attr("gdal", version)
+	for line := range strings.Lines(gdal(t, "gdalinfo", "--build")) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "PROJ_RUNTIME_VERSION="); ok {
+			t.Attr("proj", v)
+		}
+	}
+	return version
 }
 
 // atLeast reports whether "GDAL 3.13.4, released ..." is at least major.minor.
