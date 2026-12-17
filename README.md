@@ -15,8 +15,7 @@ It sits on [icechunk-go](https://github.com/solomonsealed/icechunk-go),
 public yet.
 
 **Status:** the core works and is tested: the grid, updates, reads, mosaics, kernels,
-overviews and COG export. There is no CLI, COG or point-cloud source or Worker
-service yet. See [Not here yet](#not-here-yet).
+overviews and COG export. The CLI covers the core operations. See [Not here yet](#not-here-yet).
 
 ## Quick start
 
@@ -74,17 +73,40 @@ There are no coordinate arrays, so `sel` on `x` and `y` doesn't work: use
 `rio.clip_box` or `isel`. Standard readers see one zone at a time. Only this library
 is seamless across zones.
 
+From a shell:
+
+```sh
+go install github.com/solomonsealed/icechunk-utm/cmd/icechunk-utm@latest
+
+icechunk-utm init      ./world
+icechunk-utm layer add ./world elevation -dtype int32 -fill -2147483648 -scale 0.01 -units m -native 25m -vertical EGM2008
+icechunk-utm update    ./world elevation -src patch.zarr -var dem -vertical EGM2008 -job 2026-11-02-a
+icechunk-utm overviews ./world elevation
+icechunk-utm read      ./world elevation -bbox -123.2,49.2,-123.0,49.3 -level 25m -o piece.zarr
+icechunk-utm export    ./world elevation -bbox -123.2,49.2,-123.0,49.3 -level 25m -o piece.tif
+icechunk-utm locate    -123.12 49.28
+icechunk-utm log       ./world
+```
+
+A repository or source is a path, or an `s3://`, `r2://`, `gs://` or `http(s)://`
+URL, as icechunk-go's CLI takes them. `update` reads a variable of a Zarr store or an
+Icechunk repository. `read` writes a group per zone, with the grid's georeferencing
+and `x` and `y` coordinates. `export` writes a box one zone holds as a COG, grown to
+whole kilometres so it can have overviews. `icechunk-utm <command> -h` lists a
+command's flags.
+
 ## Packages
 
 | Package | Contents |
 | --- | --- |
-| `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
+| `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `Ingest`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
 | `space` | The grid as maths: zones, ladder, layouts, windows, `Cover`, `Fit`, overlap, cell area, convergence, meshes |
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
+| `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
 
 ## What an update does
@@ -101,6 +123,24 @@ is seamless across zones.
    new tip.
 
 Changing one cell reads one chunk and writes one chunk, and a test holds it to that.
+
+## Bulk ingest
+
+A global source is too big for one commit. `Ingest` commits once per zone, a few
+zones at once, so a crash loses at most the zones in progress:
+
+```go
+lock, err := os.ReadFile("copernicus-dem-30.lock.json") // the source's files and checksums
+res, err := db.Ingest(ctx, utmdb.Patch{Layer: "elevation", Source: src}, &utmdb.IngestOptions{
+	Source: "copernicus-dem-30", Lock: lock, ZoneConcurrency: 4,
+})
+```
+
+Each zone's commit records the lock's hash on the layer's group in that zone. Run
+the same call again after a failure, and it skips the zones that finished. The lock
+is stored once, as `sources/<source>/<hash>.lock.json`. Commit metadata holds only
+its hash. Once every zone is done, `Ingest` tags the tip `ingest/<source>/<date>`.
+Rebuild overviews after it, then cut a release tag such as `v2026.12`.
 
 ## What promotion does
 
@@ -142,8 +182,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 | Missing | Why | What it needs |
 | --- | --- | --- |
-| COG and point-cloud sources | geotiff-go and copc-go are in progress, uncommitted | Thin adapters here once they are published, and geozarr-go's `cogsrc` |
-| A CLI | Not part of the core | |
+| COG and point-cloud sources | Input adapters are in progress | GeoZarr's `cogsrc` and point placement in copc-go |
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
