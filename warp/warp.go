@@ -47,6 +47,10 @@ type Raster struct {
 	Read func(ctx context.Context, row, col, rows, cols int) ([]float64, error)
 	// MaxCells limits one read: MaxReadCells if zero.
 	MaxCells int
+	// Shift, if set, takes a longitude and latitude in the grid's frame to
+	// the raster's datum: a datum shift. Without it, the two are taken to be
+	// the same, as PROJ's ballpark transformations take them.
+	Shift func(lon, lat float64) (float64, float64, bool)
 }
 
 // Fill samples r at the cell centres of g. It sets dst and valid where the
@@ -239,6 +243,11 @@ func (f *mapping) pos(col, row float64) (u, v float64, ok bool) {
 	lon, lat, err := f.g.CRS.Inverse(x, y)
 	if err != nil {
 		return 0, 0, false
+	}
+	if f.r.Shift != nil {
+		if lon, lat, ok = f.r.Shift(lon, lat); !ok {
+			return 0, 0, false
+		}
 	}
 	var sx, sy float64
 	if f.lonlat {

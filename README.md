@@ -103,7 +103,7 @@ command's flags.
 | `space` | The grid as maths: zones, ladder, layouts, windows, `Cover`, `Fit`, overlap, cell area, convergence, meshes |
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
-| `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset` |
+| `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset`, and the datum shifts that bring a source into the grid's frame |
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
 | `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
@@ -112,7 +112,8 @@ command's flags.
 ## What an update does
 
 1. It checks the source's frame and vertical datum against the layer's. A source in
-   another frame is refused unless `Patch.AssumeFrame` gives the reason.
+   another frame is shifted into it if it can be, as a `Raster` from NAD83(2011) can.
+   Otherwise it is refused unless `Patch.AssumeFrame` gives the reason.
 2. It finds every zone holding part of the source's bounds, overlap included.
 3. It fills one chunk at a time, sampling the source once per zone. A chunk the
    source replaces whole needs no read. Valid cells overwrite stored ones, or go
@@ -142,6 +143,46 @@ if err != nil {
 }
 _, err = db.Update(ctx, nil, utmdb.Patch{Layer: "elevation", Source: src})
 ```
+
+## Datum shifts
+
+The grid's frame is WGS 84 (G2296) at epoch 2020.0. `Update` shifts a `Raster` in
+another frame into it, through [geozarr-go's `Transformer`](https://github.com/solomonsealed/geozarr-go),
+when geozarr-go shifts from the raster's datum: NAD83(2011) and ITRF2008, 2014 and
+2020. It shifts heights into the layer's vertical datum through the geoids you give,
+as PROJ does between the two compound CRSs. Without them, or from another datum,
+the source is refused with `ErrFrame`. A source in plain WGS 84 is taken as it is.
+
+USGS 3DEP is NAD83(2011) with NAVD88 heights, 1.1 to 1.5 m from the grid's frame
+across the US. GEOID18 takes NAVD88 heights to NAD83(2011)'s ellipsoid, and
+EGM2008 relates heights to the grid's frame:
+
+```go
+grids := zarr.NewLocalStore("grids") // PROJ's grids, from cdn.proj.org
+geoid := func(key string) *geozarr.VerticalShift {
+	ds, _ := cogsrc.Open(ctx, grids, key, nil)
+	g, _ := geozarr.ReadVerticalGrid(ctx, ds, cogsrc.DataName, nil)
+	return &geozarr.VerticalShift{Grids: []*geozarr.VerticalGrid{g}, Multiplier: 1}
+}
+geozarr.RegisterCRS("EPSG:6318", "+proj=longlat +ellps=GRS80") // GEOID18's CRS, for cogsrc
+nad83, _ := geozarr.ParseProjString("+proj=longlat +ellps=GRS80")
+nad83.Datum = "NAD83 (National Spatial Reference System 2011)"
+
+src, err := source.NewRaster(ctx, ds, "dem", &source.RasterOptions{
+	Frame: &space.Frame{Vertical: "NAVD88"}, // the file's CRS gives NAD83(2011)
+	Geoids: []source.Geoid{
+		{Vertical: "NAVD88", CRS: nad83, N: geoid("us_noaa_g2018u0.tif")},
+		{Vertical: "EGM2008", N: geoid("us_nga_egm08_25.tif")}, // on the grid's frame
+	},
+})
+_, err = db.Update(ctx, nil, utmdb.Patch{Layer: "elevation", Source: src}) // an EGM2008 layer
+```
+
+Positions aren't moved between epochs. NAD83(2011) is fixed to the North American
+plate, so its positions come out at 2020.0. A source in ITRF2014 or a WGS 84
+realization keeps the epoch of its positions: plate motion moves two surveys ten
+years apart by 20 to 25 cm. Give a source's epoch in its `Frame`, and the commit
+records it, with the source's datum, under `utm:frame`.
 
 ## Bulk ingest
 
@@ -204,8 +245,8 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 | Missing | Why | What it needs |
 | --- | --- | --- |
-| Point-cloud sources | The adapter is in progress | Point placement in copc-go and datum shifts |
-| Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
+| Point-cloud sources | The adapter is in progress | `source/copcsrc`, placing points with copc-go after a datum shift |
+| Other datum shifts | geozarr-go shifts from NAD83(2011) and the ITRF and WGS 84 realizations only | A source in another frame, such as NAD83 (1986) or ETRS89, is refused. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
 | Landing a scratch branch on `main` only if `main` hasn't moved | icechunk-go's `ResetBranch` doesn't check where the branch is | A `ResetBranch` that takes the snapshot the branch must be at, as upstream's `reset_branch` takes `from_snapshot_id` |

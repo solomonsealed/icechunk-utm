@@ -290,6 +290,9 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 	if p.AssumeFrame != "" {
 		md[assumedKey] = []string{p.AssumeFrame}
 	}
+	if f := frameRecord(p.Source.Frame()); f != nil {
+		md[frameKey] = []map[string]any{f}
+	}
 	if raw, err := json.Marshal(md); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	} else if len(raw) > maxMetadata {

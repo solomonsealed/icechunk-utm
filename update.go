@@ -17,8 +17,10 @@ import (
 	zarr "github.com/solomonsealed/zarr-go"
 )
 
-// Source is where Update gets values.
-type Source interface {
+// Source is where Update gets values. It is an alias, of the same interface
+// type as source.Source, so that a Shifter in another package can return
+// one without importing this package.
+type Source = interface {
 	// Bounds is a box in WGS 84 holding everything the source can answer.
 	Bounds(ctx context.Context) (space.Box, error)
 	// Frame names the source's horizontal frame and, for heights, its vertical
@@ -32,6 +34,17 @@ type Source interface {
 	Fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error
 }
 
+// A Shifter is a Source that can shift itself into its layer's frame. Update
+// shifts a source in another frame if it is one, and refuses it with
+// ErrFrame if it isn't, or can't be shifted.
+type Shifter interface {
+	Source
+	// Shift returns the source with positions in the grid's frame,
+	// space.Datum at space.Epoch, and heights in vertical, or as they are if
+	// vertical is empty.
+	Shift(vertical string) (Source, error)
+}
+
 // A Patch is one source applied to one variable of a layer.
 type Patch struct {
 	Layer string
@@ -43,8 +56,8 @@ type Patch struct {
 	// Merge combines a cell's stored value (NaN for none) with the source's.
 	// The source's value replaces it if nil.
 	Merge func(old, new float64) float64
-	// AssumeFrame accepts a source in another frame, for a stated reason, which
-	// goes in the commit's metadata.
+	// AssumeFrame accepts a source in another frame as it is, for a stated
+	// reason, which goes in the commit's metadata.
 	AssumeFrame string
 }
 
@@ -85,6 +98,7 @@ type Result struct {
 const (
 	jobKey      = "utm:job"
 	assumedKey  = "utm:assumed_frame"
+	frameKey    = "utm:frame"
 	maxMetadata = 4096
 	maxAttempts = 32
 	jobLookback = 1000
@@ -114,13 +128,20 @@ func (db *DB) Update(ctx context.Context, opts *UpdateOptions, patches ...Patch)
 		}
 	}
 	var assumed []string
+	var frames []map[string]any
 	for _, p := range patches {
 		if p.AssumeFrame != "" {
 			assumed = append(assumed, p.AssumeFrame)
 		}
+		if f := frameRecord(p.Source.Frame()); f != nil {
+			frames = append(frames, f)
+		}
 	}
 	if assumed != nil {
 		md[assumedKey] = assumed
+	}
+	if frames != nil {
+		md[frameKey] = frames
 	}
 	raw, err := json.Marshal(md)
 	if err != nil {
@@ -242,6 +263,7 @@ type patchRun struct {
 	layer    *layerInfo
 	variable string
 	patch    Patch
+	src      Source // the patch's source, shifted into the layer's frame
 	res      *Result
 	chunk    uint64
 	windows  []space.Window // the source covers, from plan
@@ -263,16 +285,54 @@ func newPatchRun(s *icechunk.Session, l *layerInfo, p Patch, res *Result) (*patc
 	if err := l.checkAt(p.At); err != nil {
 		return nil, err
 	}
-	f := p.Source.Frame()
+	src := p.Source
 	if p.AssumeFrame == "" {
-		if f.Horizontal != space.WGS84 {
-			return nil, fmt.Errorf("%w: %q, want %s (or Patch.AssumeFrame, with the reason)", ErrFrame, f.Horizontal, space.WGS84)
-		}
-		if l.Vertical != "" && f.Vertical != l.Vertical {
-			return nil, fmt.Errorf("%w: vertical datum %q, want %q", ErrFrame, f.Vertical, l.Vertical)
+		if err := l.inFrame(src.Frame()); err != nil {
+			sh, ok := src.(Shifter)
+			if !ok {
+				return nil, err
+			}
+			if src, err = sh.Shift(l.Vertical); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrFrame, err)
+			}
+			if err := l.inFrame(src.Frame()); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return &patchRun{s: s, layer: l, variable: v.Name, patch: p, res: res, chunk: l.SpatialChunk, arrays: map[space.Zone]*openArray{}}, nil
+	return &patchRun{s: s, layer: l, variable: v.Name, patch: p, src: src, res: res, chunk: l.SpatialChunk, arrays: map[space.Zone]*openArray{}}, nil
+}
+
+// inFrame returns an error wrapping ErrFrame unless a source's frame is the
+// layer's.
+func (l *layerInfo) inFrame(f space.Frame) error {
+	if f.Horizontal != space.WGS84 {
+		return fmt.Errorf("%w: %q, want %s (or Patch.AssumeFrame, with the reason)", ErrFrame, f.Horizontal, space.WGS84)
+	}
+	if l.Vertical != "" && f.Vertical != l.Vertical {
+		return fmt.Errorf("%w: vertical datum %q, want %q", ErrFrame, f.Vertical, l.Vertical)
+	}
+	return nil
+}
+
+// frameRecord returns what a commit's metadata records of a source's frame:
+// its datum, epoch and vertical datum. It is nil for a source that names
+// neither a datum nor an epoch, such as one in plain WGS 84.
+func frameRecord(f space.Frame) map[string]any {
+	if f.Datum == "" && f.Epoch == 0 {
+		return nil
+	}
+	r := map[string]any{}
+	if f.Datum != "" {
+		r["datum"] = f.Datum
+	}
+	if f.Epoch != 0 {
+		r["epoch"] = f.Epoch
+	}
+	if f.Vertical != "" {
+		r["vertical"] = f.Vertical
+	}
+	return r
 }
 
 func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) {
@@ -299,7 +359,7 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 // plan finds the windows the patch's source covers, and returns how many
 // chunks they span.
 func (u *patchRun) plan(ctx context.Context) (int, error) {
-	box, err := u.patch.Source.Bounds(ctx)
+	box, err := u.src.Bounds(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -386,7 +446,7 @@ func (u *patchRun) window(ctx context.Context, w space.Window, b *buffers) error
 		return nil
 	}
 	b.reset(w.Len())
-	if err := u.patch.Source.Fill(ctx, w, b.dst, b.valid); err != nil {
+	if err := u.src.Fill(ctx, w, b.dst, b.valid); err != nil {
 		return err
 	}
 	if !all {

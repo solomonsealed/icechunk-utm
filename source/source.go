@@ -1,5 +1,6 @@
 // Package source holds the sources Update takes values from: a function of
-// position, an array in memory, and any raster geozarr-go can open.
+// position, an array in memory, and any raster geozarr-go can open, and the
+// datum shifts that bring a source into the grid's frame.
 package source
 
 import (
@@ -62,14 +63,31 @@ func (f Func) Fill(_ context.Context, w space.Window, dst []float64, valid []boo
 }
 
 // frameOf returns a CRS's frame. WGS 84's ellipsoid is what can be told from
-// a CRS alone: anything else, such as NAD83's GRS80, isn't this grid's frame.
+// a CRS alone: anything else, such as NAD83's GRS80, isn't this grid's frame,
+// and has the datum the CRS names.
 func frameOf(crs *geozarr.CRS, vertical string) space.Frame {
 	a, rf := crs.Ellipsoid()
-	h := crs.String()
 	if a == 6378137 && math.Abs(rf-298.257223563) < 1e-6 {
-		h = space.WGS84
+		return space.Frame{Horizontal: space.WGS84, Vertical: vertical}
 	}
-	return space.Frame{Horizontal: h, Vertical: vertical}
+	return space.Frame{Horizontal: crs.String(), Vertical: vertical, Datum: crs.Datum}
+}
+
+// override returns frame f with what o gives: its horizontal frame, with
+// o's datum, or else its datum, and its vertical datum and epoch.
+func override(f, o space.Frame) space.Frame {
+	if o.Horizontal != "" {
+		f.Horizontal, f.Datum = o.Horizontal, o.Datum
+	} else if o.Datum != "" {
+		f.Datum = o.Datum
+	}
+	if o.Vertical != "" {
+		f.Vertical = o.Vertical
+	}
+	if o.Epoch != 0 {
+		f.Epoch = o.Epoch
+	}
+	return f
 }
 
 func boundsOf(g space.Grid) (space.Box, error) {
@@ -168,9 +186,14 @@ type RasterOptions struct {
 	CRS *geozarr.CRS
 	// NoData, if set, is a decoded value meaning no data, besides NaN.
 	NoData *float64
-	// Frame overrides the frame worked out from the CRS. Files don't always
-	// say: a height's vertical datum usually has to be given here.
+	// Frame overrides what it gives of the frame worked out from the CRS: a
+	// horizontal frame replaces the CRS's, and its datum. Files don't always
+	// say: a height's vertical datum usually has to be given here, and a
+	// coordinate epoch always does.
 	Frame *space.Frame
+	// Geoids relate the vertical datums Shift moves heights between, the
+	// raster's and its layer's, to ellipsoidal heights.
+	Geoids []Geoid
 	// MaxCells limits one read: warp.MaxReadCells if zero.
 	MaxCells int
 }
@@ -185,6 +208,7 @@ type Raster struct {
 	start  []uint64
 	count  []uint64
 	ry, rx int
+	shift  *Shift
 }
 
 // NewRaster returns a variable of a dataset as a source.
@@ -230,7 +254,7 @@ func NewRaster(ctx context.Context, ds *geozarr.Dataset, name string, opts *Rast
 	s.grid = space.Grid{CRS: crs, Transform: t, Rows: g.Height, Cols: g.Width}
 	s.frame = frameOf(crs, "")
 	if opts.Frame != nil {
-		s.frame = *opts.Frame
+		s.frame = override(s.frame, *opts.Frame)
 	}
 	return s, nil
 }
@@ -255,10 +279,32 @@ func rasterCRS(ds *geozarr.Dataset, v *geozarr.Variable, g *geozarr.Grid, opts *
 }
 
 // Bounds implements utmdb.Source.
-func (s *Raster) Bounds(context.Context) (space.Box, error) { return boundsOf(s.grid) }
+func (s *Raster) Bounds(context.Context) (space.Box, error) {
+	b, err := boundsOf(s.grid)
+	if err != nil || s.shift == nil {
+		return b, err
+	}
+	return s.shift.widen(b), nil
+}
 
 // Frame implements utmdb.Source.
 func (s *Raster) Frame() space.Frame { return s.frame }
+
+// Shift implements utmdb.Shifter: it returns the raster with positions in
+// the grid's frame, and heights in vertical through RasterOptions.Geoids.
+func (s *Raster) Shift(vertical string) (Source, error) {
+	sh, err := NewShift(s.grid.CRS, s.frame, vertical, s.opts.Geoids)
+	if err != nil {
+		return nil, err
+	}
+	c := *s
+	c.shift = sh
+	c.frame = space.Frame{Horizontal: space.WGS84, Vertical: s.frame.Vertical}
+	if vertical != "" {
+		c.frame.Vertical = vertical
+	}
+	return &c, nil
+}
 
 // Grid returns the raster's lattice.
 func (s *Raster) Grid() space.Grid { return s.grid }
@@ -285,5 +331,17 @@ func (s *Raster) read(ctx context.Context, row, col, rows, cols int) ([]float64,
 // Fill implements utmdb.Source.
 func (s *Raster) Fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error {
 	r := &warp.Raster{Grid: s.grid, Read: s.read, MaxCells: s.opts.MaxCells}
-	return warp.Fill(ctx, r, s.opts.Kernel, w.Grid(), nil, dst, valid)
+	if s.shift == nil {
+		return warp.Fill(ctx, r, s.opts.Kernel, w.Grid(), nil, dst, valid)
+	}
+	r.Shift = func(lon, lat float64) (float64, float64, bool) {
+		lon, lat, err := s.shift.Inverse(lon, lat)
+		return lon, lat, err == nil
+	}
+	g := w.Grid()
+	if err := warp.Fill(ctx, r, s.opts.Kernel, g, nil, dst, valid); err != nil {
+		return err
+	}
+	s.shift.heights(g, dst, valid)
+	return nil
 }

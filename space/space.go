@@ -15,8 +15,10 @@ const (
 	SquareM = 100_000
 
 	// FrameName and Epoch are the grid's horizontal frame and the coordinate
-	// epoch sources are brought to.
+	// epoch sources are brought to. Datum is the frame as geozarr-go's
+	// CRS.Datum names it.
 	FrameName = "WGS 84 (G2296), aligned with ITRF2020"
+	Datum     = "World Geodetic System 1984 (G2296)"
 	Epoch     = 2020.0
 
 	wgs84A = 6_378_137.0
@@ -31,4 +33,11 @@ const WGS84 = "WGS 84"
 type Frame struct {
 	Horizontal string
 	Vertical   string
+	// Datum is the horizontal frame's datum and realization, as geozarr-go's
+	// CRS.Datum names it: "NAD83 (National Spatial Reference System 2011)",
+	// say. It is empty if it isn't known, and for plain WGS 84.
+	Datum string
+	// Epoch is the coordinate epoch of the positions, a decimal year, or 0 if
+	// it isn't known.
+	Epoch float64
 }

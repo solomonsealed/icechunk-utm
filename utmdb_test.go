@@ -2,6 +2,7 @@ package utmdb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -690,6 +691,162 @@ func TestFrames(t *testing.T) {
 	}
 	if !found {
 		t.Error("the commit doesn't record the reason")
+	}
+}
+
+var _ Shifter = (*source.Raster)(nil)
+
+// nadRaster returns a raster of 1000 m heights in NAD83(2011) / UTM zone 11N,
+// 300 m across, at Lake Tahoe.
+func nadRaster(t *testing.T, crs *geozarr.CRS, opts *source.RasterOptions) *source.Raster {
+	t.Helper()
+	const n, cell, x0, y1 = 10, 30.0, 240_000.0, 4_321_000.0
+	xs, ys, vals := make([]float64, n), make([]float64, n), make([]float32, n*n)
+	for i := range n {
+		xs[i], ys[i] = x0+(float64(i)+0.5)*cell, y1-(float64(i)+0.5)*cell
+	}
+	for i := range vals {
+		vals[i] = 1000
+	}
+	xa, _ := zarr.FromSlice([]uint64{n}, xs)
+	ya, _ := zarr.FromSlice([]uint64{n}, ys)
+	va, _ := zarr.FromSlice([]uint64{n, n}, vals)
+	spec := &geozarr.DatasetSpec{Variables: []*geozarr.VariableSpec{
+		{Name: "x", Dims: []string{"x"}, Data: &geozarr.Data{Values: xa}},
+		{Name: "y", Dims: []string{"y"}, Data: &geozarr.Data{Values: ya}},
+		{Name: "dem", Dims: []string{"y", "x"}, Data: &geozarr.Data{Values: va}},
+	}}
+	store := zarr.NewMemoryStore()
+	if err := geozarr.Write(ctx, store, "", spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := geozarr.Open(ctx, geozarr.StoreSource(store), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := source.RasterOptions{}
+	if opts != nil {
+		o = *opts
+	}
+	o.CRS = crs
+	r, err := source.NewRaster(ctx, ds, "dem", &o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestShiftedFrames(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, Layer{Name: "dem", DataType: "float32", Native: space.M10, VerticalDatum: "EGM2008", Zones: []space.Zone{10, 11}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateLayer(ctx, Layer{Name: "cover", DataType: "float32", Native: space.M10, Zones: []space.Zone{10, 11}}); err != nil {
+		t.Fatal(err)
+	}
+	nad, err := geozarr.ParseProjString("+proj=utm +zone=11 +ellps=GRS80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nad.Datum = "NAD83 (National Spatial Reference System 2011)"
+
+	// Positions alone, for a layer without heights, with the epoch recorded.
+	plain := nadRaster(t, nad, &source.RasterOptions{Frame: &space.Frame{Epoch: 2010}})
+	res, err := db.Update(ctx, nil, Patch{Layer: "cover", Source: plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Chunks[11] == 0 {
+		t.Errorf("chunks %v", res.Chunks)
+	}
+	var md map[string]any
+	for si, err := range db.repo.Ancestry(ctx, icechunk.AtBranch(db.Branch)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if si.ID == res.Snapshot {
+			md = si.Metadata
+		}
+	}
+	want := `[{"datum":"NAD83 (National Spatial Reference System 2011)","epoch":2010}]`
+	if got, _ := json.Marshal(md[frameKey]); string(got) != want {
+		t.Errorf("metadata %s, want %s", got, want)
+	}
+
+	// The shifted raster's bounds hold its corners, shifted 1.5 m west.
+	shifted, err := plain.Shift("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := shifted.Bounds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := source.NewShift(nad, plain.Frame(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, xy := range [][2]float64{{240_000, 4_321_000}, {240_300, 4_320_700}} {
+		lon, lat, _ := nad.Inverse(xy[0], xy[1])
+		glon, glat, _, err := sh.Forward(lon, lat, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := (lon - glon) * 111_320 * math.Cos(lat*math.Pi/180); d < 1.3 || d > 1.6 {
+			t.Errorf("shifted %.3f m west", d)
+		}
+		if glon < box.West || glon > box.East || glat < box.South || glat > box.North {
+			t.Errorf("(%v, %v) is outside %+v", glon, glat, box)
+		}
+	}
+
+	// NAVD88 heights need geoids to reach EGM2008.
+	heights := &source.RasterOptions{Frame: &space.Frame{Vertical: "NAVD88"}}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "dem", Source: nadRaster(t, nad, heights)}); !errors.Is(err, ErrFrame) || !errors.Is(err, geozarr.ErrUnsupported) {
+		t.Errorf("without geoids: %v", err)
+	}
+	constant := func(n float32) *geozarr.VerticalShift {
+		g, err := geozarr.NewVerticalGrid(-121, 38, 1, 1, 2, 2, []float32{n, n, n, n})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &geozarr.VerticalShift{Grids: []*geozarr.VerticalGrid{g}, Multiplier: 1}
+	}
+	geo, err := geozarr.ParseProjString("+proj=longlat +ellps=GRS80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	geo.Datum = nad.Datum
+	heights.Geoids = []source.Geoid{{Vertical: "NAVD88", CRS: geo, N: constant(-30)}, {Vertical: "EGM2008", N: constant(-28)}}
+	res, err = db.Update(ctx, nil, Patch{Layer: "dem", Source: nadRaster(t, nad, heights)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch(db.Branch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := r.Read(ctx, "dem", space.Box{West: -120.0015, South: 38.998, East: -120.0005, North: 38.999}, 0, nil)
+	if err != nil || len(ps) == 0 {
+		t.Fatal(ps, err)
+	}
+	// 1000 m above NAVD88 is 970 m above NAD83(2011)'s ellipsoid, about 969 m
+	// above G2296's, and 997 m above EGM2008 here.
+	for _, p := range ps {
+		for _, v := range p.Float64s() {
+			if !(v > 996.5 && v < 997.5) {
+				t.Fatalf("zone %s: heights %v", p.Window.Zone, p.Float64s())
+			}
+		}
+	}
+
+	// geozarr-go has no shift from NAD83's first realization.
+	nad1986, err := geozarr.CRSFromCode("EPSG:26911")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "cover", Source: nadRaster(t, nad1986, nil)}); !errors.Is(err, ErrFrame) {
+		t.Errorf("NAD83 (1986): %v", err)
 	}
 }
 

@@ -36,7 +36,8 @@ The grid is fixed before any data is written, and recorded in the root's
   m per degree. Cells in the overlap are written to both zones, each sampled from
   the source directly. Any square up to 10 km on a side lies in one zone.
 - **Frame.** WGS 84 (G2296, aligned with ITRF2020), epoch 2020.0. The vertical datum
-  is per layer. A source in another frame is refused.
+  is per layer. A source in another frame is shifted into it, positions and heights,
+  as PROJ shifts them, or refused. A source in plain WGS 84 is taken as it is.
 
 ## The repository
 
@@ -100,6 +101,7 @@ Commit metadata keys:
 | --- | --- |
 | `utm:job` | The job that made this commit. A retry finds it, and writes nothing |
 | `utm:assumed_frame` | Why a source in another frame was accepted |
+| `utm:frame` | The datum, coordinate epoch and vertical datum of each source that names a datum or an epoch |
 | `utm:source` | What the update service read: `plane`, or `icechunk:<prefix>@<snapshot>:<variable>` |
 | `utm:service` | What ran the job, such as `icechunk-utm-worker/0` |
 | `utm:overviews_of` | The layer an overview commit rebuilt |
