@@ -5,12 +5,14 @@
     python consistency/record.py overview  # overview_*.bin, overview.json (needs gdaladdo)
     python consistency/record.py flags     # flags/: a repository, and a copy with a feature flag set
     python consistency/record.py copernicus [dir]  # copernicus_*, copernicus.json (needs gdalwarp, gdal_translate)
+    python consistency/record.py datum     # grids/*.gtx, datum.json
 """
 import json
 import math
 import pathlib
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -219,6 +221,76 @@ def record_copernicus(tiles=None):
     print("copernicus recorded", meta["cases"])
 
 
+def gtx(path, lon0, lat0, d, cols, rows, f):
+    """A grid in NOAA's GTX format: a header, then nodes row by row from the south-west."""
+    lon, lat = np.meshgrid(lon0 + np.arange(cols) * d, lat0 + np.arange(rows) * d)
+    header = struct.pack(">4d2i", lat0, lon0 % 360, d, d, rows, cols)
+    path.write_bytes(header + f(lon, lat).astype(">f4").tobytes())
+
+
+def plane(x, y):
+    """The heights of the shifted raster: a plane, which bilinear sampling keeps exactly."""
+    return 1500 + 0.02 * (x - 237_000) - 0.01 * (y - 4_324_000)
+
+
+def record_datum():
+    """PROJ's datum shift from NAD83(2011) and NAVD88 heights to WGS 84 (G2296) at epoch 2020.0, with
+    EGM2008 and ellipsoidal heights, through the operations PROJ picks itself. Synthetic grids stand in
+    for GEOID18's and EGM2008's, under the names PROJ looks for when the real ones are missing."""
+    grids = OUT / "grids"
+    grids.mkdir(exist_ok=True)
+    gtx(grids / "g2018u0.gtx", -123, 37, 0.05, 81, 81,
+        lambda lon, lat: -30 + 3 * np.sin(np.radians(lon) * 40) + 2 * np.cos(np.radians(lat) * 55))
+    gtx(grids / "egm08_25.gtx", -124, 36, 0.1, 61, 61,
+        lambda lon, lat: -29 + 2.5 * np.sin(np.radians(lon) * 35 + 1) + 1.5 * np.cos(np.radians(lat) * 45))
+    pyproj.datadir.append_data_dir(str(grids))
+    pyproj.network.set_network_enabled(False)
+    epoch = 2020.0
+
+    def transformer(a, b):
+        return pyproj.Transformer.from_crs(a, b, always_xy=True, only_best=True)
+
+    to_egm = transformer("EPSG:6318+5703", "EPSG:10606+3855")
+    to_ellipsoid = transformer("EPSG:6318+5703", "EPSG:10605")
+    to_source = transformer("EPSG:10606", "EPSG:6318")  # a position without a height
+    rng = random.Random(2)
+    points = []
+    for _ in range(40):
+        lon, lat, h = rng.uniform(-122.8, -119.2), rng.uniform(37.2, 40.8), rng.uniform(-80, 4300)
+        glon, glat, egm, _ = to_egm.transform(lon, lat, h, epoch)
+        elon, elat, ell, _ = to_ellipsoid.transform(lon, lat, h, epoch)
+        assert abs(elon - glon) < 1e-12 and abs(elat - glat) < 1e-12
+        slon, slat, _, _ = to_source.transform(glon, glat, 0, epoch)
+        points.append(dict(Lon=lon, Lat=lat, H=h, GridLon=glon, GridLat=glat, EGM2008=egm, Ellipsoidal=ell,
+                           SourceLon=slon, SourceLat=slat))
+
+    # A raster in NAD83(2011) / UTM zone 11N with NAVD88 heights, 30 m cells, across -120°: the
+    # 10|11 strip edge. Its heights at cell centres of a 25 m layer in both zones.
+    crs = pyproj.CRS("EPSG:6340+5703")
+    raster = dict(WKT=crs.to_wkt("WKT1_GDAL"), X0=237_000.0, Y1=4_324_000.0, Cell=30.0, Cols=200, Rows=200)
+    project = transformer("EPSG:6318", "EPSG:6340")
+    cells = []
+    for zone in (10, 11):
+        utm = pyproj.Proj(f"EPSG:{32600 + zone}")  # the zone's projection, on WGS 84's ellipsoid
+        while len(cells) < 20 * (zone - 9):
+            x, y = utm(rng.uniform(-120.03, -119.975), rng.uniform(38.975, 39.022))
+            x, y = (x // 25 + 0.5) * 25, (y // 25 + 0.5) * 25  # a cell centre
+            glon, glat = utm(x, y, inverse=True)
+            lon, lat, _, _ = to_source.transform(glon, glat, 0, epoch)
+            xs, ys = project.transform(lon, lat)
+            col, row = (xs - raster["X0"]) / raster["Cell"], (raster["Y1"] - ys) / raster["Cell"]
+            if not (1 <= col <= raster["Cols"] - 2 and 1 <= row <= raster["Rows"] - 2):
+                continue  # where bilinear sampling has all four neighbours
+            v = plane(xs, ys)
+            _, _, egm, _ = to_egm.transform(lon, lat, v, epoch)
+            cells.append(dict(Zone=f"{zone:02d}", X=x, Y=y, SourceX=xs, SourceY=ys, NAVD88=v, EGM2008=egm))
+
+    operations = to_egm.get_last_used_operation().description
+    out = dict(PROJ=pyproj.proj_version_str, Epoch=epoch, Operations=operations, Points=points, Raster=raster, Cells=cells)
+    (OUT / "datum.json").write_text(json.dumps(out, indent=1) + "\n")
+    print(f"{len(points)} points, {len(cells)} cells: {operations}")
+
+
 if __name__ == "__main__":
     {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags,
-     "copernicus": record_copernicus}[sys.argv[1]](*sys.argv[2:])
+     "copernicus": record_copernicus, "datum": record_datum}[sys.argv[1]](*sys.argv[2:])
