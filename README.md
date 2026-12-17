@@ -248,6 +248,8 @@ Other things to know:
 
 ## Tests
 
+See [Contributing](CONTRIBUTING.md) for the checks and PR workflow.
+
 `./scripts/check` runs CI's offline checks from any working directory: gofmt,
 `go mod tidy -diff`, vet, the race suite with the replay of PROJ's, gdalwarp's and
 gdaladdo's recorded answers, and the `js/wasm` and `wasip1` builds. It sets
