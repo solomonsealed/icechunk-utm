@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Usage: ./scripts/check
+#
+# Runs CI's offline checks, from any working directory: gofmt, go mod tidy,
+# vet, the race suite and the js/wasm and wasip1 builds. It changes no files.
+# The live checks against Python, CTrees and GDAL are in consistency/README.md.
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+export GOWORK=off
+unset UTM_PYTHON UTM_LIVE UTM_GDAL R2_ACCOUNT_ID \
+  AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_ENDPOINT_URL AWS_REGION
+
+unformatted=$(gofmt -l .)
+if [[ -n "$unformatted" ]]; then
+  printf 'Run gofmt on these files\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+
+go mod tidy -diff
+go vet ./...
+# Includes the replay of PROJ's, gdalwarp's and gdaladdo's recorded answers.
+go test -race -timeout 30m ./...
+GOOS=js GOARCH=wasm go build ./...
+GOOS=wasip1 GOARCH=wasm go build ./...

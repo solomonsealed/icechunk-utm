@@ -18,12 +18,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  verify:
+    # The offline checks, as contributors run them: gofmt, go mod tidy, vet,
+    # the race suite and the js/wasm and wasip1 builds.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: ./scripts/check
+
   test:
+    # macOS runners can queue for hours, which held up every run on
+    # 2026-12-16, so macOS runs nightly and by hand. Ubuntu runs verify.
+    if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)
     strategy:
       matrix:
-        # macOS runners can queue for hours, which held up every run on
-        # 2026-12-16, so macOS runs nightly and by hand, and Ubuntu always.
-        os: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -31,7 +43,6 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: test -z "$(gofmt -l .)"
       # Includes the replay of PROJ's, gdalwarp's and gdaladdo's recorded answers.
       - run: go test -race ./...
       - run: GOOS=js GOARCH=wasm go build ./...
