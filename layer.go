@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/space"
 	zarr "github.com/solomonsealed/zarr-go"
 )
@@ -346,7 +347,7 @@ func (db *DB) CreateLayer(ctx context.Context, l Layer) error {
 					DimensionNames: dimNames,
 					Attributes:     a,
 				}
-				if _, err := s.CreateArray(ctx, arrayPath(z, l.Name, lv, v.Name), spec); err != nil {
+				if _, err := icezarr.CreateArray(ctx, s, arrayPath(z, l.Name, lv, v.Name), spec, nil); err != nil {
 					return err
 				}
 			}

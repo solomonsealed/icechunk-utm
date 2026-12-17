@@ -13,6 +13,7 @@ import (
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-go/storage"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
@@ -360,7 +361,7 @@ func (a arrayCell) Fill(_ context.Context, w space.Window, dst []float64, valid 
 func TestConflictRules(t *testing.T) {
 	cell := func(row uint64) func(s *icechunk.Session) {
 		return func(s *icechunk.Session) {
-			a, err := s.OpenArray(ctx, arrayPath(33, "surface", space.M25, "surface"))
+			a, err := icezarr.OpenArray(ctx, s, arrayPath(33, "surface", space.M25, "surface"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -371,7 +372,7 @@ func TestConflictRules(t *testing.T) {
 		}
 	}
 	overview := func(s *icechunk.Session) {
-		a, err := s.OpenArray(ctx, arrayPath(33, "surface", space.KM1, "surface"))
+		a, err := icezarr.OpenArray(ctx, s, arrayPath(33, "surface", space.KM1, "surface"), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

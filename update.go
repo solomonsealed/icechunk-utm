@@ -12,6 +12,7 @@ import (
 	"time"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/space"
 	zarr "github.com/solomonsealed/zarr-go"
 )
@@ -270,7 +271,7 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 	if !u.layer.hasZone(z) {
 		return nil, fmt.Errorf("%w: %s in %q", ErrZone, z, u.layer.Name)
 	}
-	a, err := u.s.OpenArray(ctx, arrayPath(z, u.layer.Name, u.layer.native, u.variable))
+	a, err := icezarr.OpenArray(ctx, u.s, arrayPath(z, u.layer.Name, u.layer.native, u.variable), nil)
 	if err != nil {
 		return nil, err
 	}

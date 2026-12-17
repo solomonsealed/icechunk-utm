@@ -9,6 +9,7 @@ import (
 
 	geozarr "github.com/solomonsealed/geozarr-go"
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
 	zarr "github.com/solomonsealed/zarr-go"
@@ -124,7 +125,7 @@ func (r *Reader) open(l *layerInfo, z space.Zone, lv space.Level, variable strin
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := r.s.OpenArray(context.Background(), arrayPath(z, l.Name, lv, v.Name))
+	a, err := icezarr.OpenArray(context.Background(), r.s, arrayPath(z, l.Name, lv, v.Name), nil)
 	if err != nil {
 		return nil, nil, err
 	}

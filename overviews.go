@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/overview"
 	"github.com/solomonsealed/icechunk-utm/space"
 	zarr "github.com/solomonsealed/zarr-go"
@@ -202,7 +203,7 @@ func sameManifests(a, b *icechunk.Node) bool {
 // rebuildLevel recomputes the blocks of a coarse level under changed fine
 // chunks, and returns the coarse chunks that changed.
 func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z space.Zone, v varInfo, fine, coarse space.Level, factor int, dirty [][]uint32) ([][]uint32, error) {
-	fa, err := s.OpenArray(ctx, arrayPath(z, l.Name, fine, v.Name))
+	fa, err := icezarr.OpenArray(ctx, s, arrayPath(z, l.Name, fine, v.Name), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +211,7 @@ func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z spac
 	if err != nil {
 		return nil, err
 	}
-	ca, err := s.OpenArray(ctx, arrayPath(z, l.Name, coarse, v.Name))
+	ca, err := icezarr.OpenArray(ctx, s, arrayPath(z, l.Name, coarse, v.Name), nil)
 	if err != nil {
 		return nil, err
 	}

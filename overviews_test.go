@@ -9,6 +9,7 @@ import (
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
@@ -25,7 +26,7 @@ func dump(t *testing.T, db *DB, layer string, levels []space.Level, zones []spac
 	for _, z := range zones {
 		for _, lv := range levels {
 			path := arrayPath(z, layer, lv, layer)
-			a, err := s.OpenArray(ctx, path)
+			a, err := icezarr.OpenArray(ctx, s, path, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
