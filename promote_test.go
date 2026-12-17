@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -483,6 +485,10 @@ func TestPromoteRefusesDivergedTargets(t *testing.T) {
 			r, id := main(t, target)
 			return r.CreateTag(ctx, "v2026.12", id)
 		}},
+		{"a config of its own", func(t *testing.T, target storage.Storage) error {
+			r, _ := main(t, target)
+			return r.SetManifestSplitting(ctx, nil)
+		}},
 		{"another repository", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -502,13 +508,7 @@ func TestPromoteRefusesDivergedTargets(t *testing.T) {
 				}
 			}
 			addAt(t, db, "b", 5)
-			before := objects(t, target)
-			if _, err := Promote(ctx, target, staging, nil); !errors.Is(err, ErrDiverged) {
-				t.Fatalf("promoted: %v", err)
-			}
-			if after := objects(t, target); !maps.EqualFunc(after, before, bytes.Equal) {
-				t.Errorf("the target changed: %d objects, was %d", len(after), len(before))
-			}
+			refused(t, target, staging)
 		})
 	}
 
@@ -548,5 +548,73 @@ func TestPromoteRefusesDivergedTargets(t *testing.T) {
 	}
 	if v := cell(t, target.Memory, icechunk.AtBranch("main")); v != 9 {
 		t.Errorf("main: %g", v)
+	}
+}
+
+// refused checks that promoting staging to the target fails with ErrDiverged,
+// and leaves the target as it was.
+func refused(t *testing.T, target, staging storage.Storage) {
+	t.Helper()
+	before := objects(t, target)
+	if _, err := Promote(ctx, target, staging, nil); !errors.Is(err, ErrDiverged) {
+		t.Errorf("promoted: %v", err)
+	}
+	if after := objects(t, target); !maps.EqualFunc(after, before, bytes.Equal) {
+		t.Errorf("the target changed: %d objects, was %d", len(after), len(before))
+	}
+}
+
+// recorded copies a repository that icechunk-python wrote, in
+// consistency/testdata/flags, to a directory of its own.
+func recorded(t *testing.T, name string) storage.Storage {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join("consistency", "testdata", "flags", name))); err != nil {
+		t.Fatal(err)
+	}
+	return storage.NewLocal(dir)
+}
+
+func TestPromoteRefusesChangedSettings(t *testing.T) {
+	// The config changed in staging after it was copied from the target.
+	staging, db := stagedGrid(t)
+	addAt(t, db, "a", 3)
+	target := storage.NewMemory(nil)
+	if _, err := Promote(ctx, target, staging, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Repository().SetManifestSplitting(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	addAt(t, db, "b", 5)
+	refused(t, target, staging)
+
+	// An empty target takes staging's config.
+	empty := storage.NewMemory(nil)
+	if _, err := Promote(ctx, empty, staging, nil); err != nil {
+		t.Fatal(err)
+	}
+	holds(t, empty, staging)
+
+	// icechunk-python disabled create_tag in a copy of the target: in
+	// staging, or on the target, as the copy is promoted the other way.
+	refused(t, recorded(t, "target"), recorded(t, "staging"))
+	refused(t, recorded(t, "staging"), recorded(t, "target"))
+
+	// An empty target takes staging's flags.
+	empty = storage.NewMemory(nil)
+	if _, err := Promote(ctx, empty, recorded(t, "staging"), nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := icechunk.Open(ctx, empty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := r.LookupBranch(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CreateTag(ctx, "v2026.12", id); !errors.Is(err, icechunk.ErrFeatureDisabled) {
+		t.Errorf("a tag on the promoted target: %v", err)
 	}
 }
