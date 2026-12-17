@@ -175,8 +175,12 @@ isolates over a minute or so: until then some reads answer 503
 
 icechunk-go doesn't expire snapshots or collect garbage; icechunk-python does.
 Upstream's [issue 2524](https://github.com/earth-mover/icechunk/issues/2524)
-loses a rebasing session's writes once expiry drops its base snapshot, so pause
-the consumer while it runs:
+loses a rebasing session's writes once expiry drops its base snapshot. Pause
+the consumer during maintenance.
+
+Before pausing for expiry, check for a staging fork of the target. Wait until
+the fork is retired before expiring either copy. For cutover and recovery, see
+the [promotion runbook](../README.md#promotion-runbook).
 
 1. `npx wrangler queues pause-delivery icechunk-utm-jobs-staging`. Jobs can
    still be sent; they wait in the queue.
