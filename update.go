@@ -22,6 +22,8 @@ import (
 // one without importing this package.
 type Source = interface {
 	// Bounds is a box in WGS 84 holding everything the source can answer.
+	// Sources whose footprint depends on the cell size can additionally
+	// implement BoundsAt(context.Context, space.Level) (space.Box, error).
 	Bounds(ctx context.Context) (space.Box, error)
 	// Frame names the source's horizontal frame and, for heights, its vertical
 	// datum.
@@ -359,7 +361,15 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 // plan finds the windows the patch's source covers, and returns how many
 // chunks they span.
 func (u *patchRun) plan(ctx context.Context) (int, error) {
-	box, err := u.src.Bounds(ctx)
+	var box space.Box
+	var err error
+	if src, ok := u.src.(interface {
+		BoundsAt(context.Context, space.Level) (space.Box, error)
+	}); ok {
+		box, err = src.BoundsAt(ctx, u.layer.native)
+	} else {
+		box, err = u.src.Bounds(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}

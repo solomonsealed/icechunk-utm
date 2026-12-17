@@ -41,7 +41,8 @@ type Geoid struct {
 //
 // Positions aren't moved between epochs. NAD83(2011) is fixed to the North
 // American plate, so its positions come out at 2020.0, while a source in
-// ITRF2014, say, keeps the epoch of its positions.
+// ITRF2014, say, keeps the epoch of its positions. The zero Shift shifts
+// nothing.
 type Shift struct {
 	datum    string               // the source's, if it isn't the grid's
 	h        *geozarr.Transformer // from the source's datum, nil if it is the grid's

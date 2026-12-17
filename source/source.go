@@ -62,30 +62,29 @@ func (f Func) Fill(_ context.Context, w space.Window, dst []float64, valid []boo
 	return nil
 }
 
-// frameOf returns a CRS's frame. WGS 84's ellipsoid is what can be told from
-// a CRS alone: anything else, such as NAD83's GRS80, isn't this grid's frame,
-// and has the datum the CRS names.
-func frameOf(crs *geozarr.CRS, vertical string) space.Frame {
-	a, rf := crs.Ellipsoid()
-	if a == 6378137 && math.Abs(rf-298.257223563) < 1e-6 {
-		return space.Frame{Horizontal: space.WGS84, Vertical: vertical}
+// FrameOf returns the frame of a CRS, with heights in vertical, and with what
+// over gives in its place: a horizontal frame replaces the CRS's, and its
+// datum. WGS 84's ellipsoid is what can be told from a CRS alone: anything
+// else, such as NAD83's GRS80, isn't this grid's frame, and has the datum the
+// CRS names.
+func FrameOf(crs *geozarr.CRS, vertical string, over *space.Frame) space.Frame {
+	f := space.Frame{Horizontal: crs.String(), Vertical: vertical, Datum: crs.Datum}
+	if a, rf := crs.Ellipsoid(); a == 6378137 && math.Abs(rf-298.257223563) < 1e-6 {
+		f.Horizontal, f.Datum = space.WGS84, ""
 	}
-	return space.Frame{Horizontal: crs.String(), Vertical: vertical, Datum: crs.Datum}
-}
-
-// override returns frame f with what o gives: its horizontal frame, with
-// o's datum, or else its datum, and its vertical datum and epoch.
-func override(f, o space.Frame) space.Frame {
-	if o.Horizontal != "" {
-		f.Horizontal, f.Datum = o.Horizontal, o.Datum
-	} else if o.Datum != "" {
-		f.Datum = o.Datum
+	if over == nil {
+		return f
 	}
-	if o.Vertical != "" {
-		f.Vertical = o.Vertical
+	if over.Horizontal != "" {
+		f.Horizontal, f.Datum = over.Horizontal, over.Datum
+	} else if over.Datum != "" {
+		f.Datum = over.Datum
 	}
-	if o.Epoch != 0 {
-		f.Epoch = o.Epoch
+	if over.Vertical != "" {
+		f.Vertical = over.Vertical
+	}
+	if over.Epoch != 0 {
+		f.Epoch = over.Epoch
 	}
 	return f
 }
@@ -137,7 +136,7 @@ func (a *Array) Frame() space.Frame {
 	if a.SourceFrame != nil {
 		return *a.SourceFrame
 	}
-	return frameOf(a.CRS, "")
+	return FrameOf(a.CRS, "", nil)
 }
 
 func (a *Array) grid() space.Grid {
@@ -252,10 +251,7 @@ func NewRaster(ctx context.Context, ds *geozarr.Dataset, name string, opts *Rast
 		return nil, fmt.Errorf("source: variable %q has dimensions %v, want y before x", name, v.Dims)
 	}
 	s.grid = space.Grid{CRS: crs, Transform: t, Rows: g.Height, Cols: g.Width}
-	s.frame = frameOf(crs, "")
-	if opts.Frame != nil {
-		s.frame = override(s.frame, *opts.Frame)
-	}
+	s.frame = FrameOf(crs, "", opts.Frame)
 	return s, nil
 }
 

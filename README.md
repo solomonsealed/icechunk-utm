@@ -1,7 +1,7 @@
 # icechunk-utm
 
 A Go library that makes the whole world one grid you can read and update. A
-raster or a function lands anywhere on Earth on a fixed metric grid in the right
+raster, a point cloud or a function lands anywhere on Earth on a fixed metric grid in the right
 UTM or UPS zones, as one atomic [Icechunk](https://icechunk.io) commit.
 
 Every zone stays an ordinary Zarr v3 hierarchy in its own projected CRS. Scale error
@@ -104,10 +104,24 @@ command's flags.
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset`, and the datum shifts that bring a source into the grid's frame |
+| [`source/copcsrc`](source/copcsrc) | Grid a COPC point cloud directly onto each zone's lattice, with datum shifts and per-cell statistics |
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
 | `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
+
+### Point-cloud updates
+
+Pass an open `copc.File` to `copcsrc.New` and use the resulting source in
+`Update`. The adapter selects nodes by window and decodes one at a time.
+For a ground DEM, set `Options.Fields` to `las.Classification` and use
+`Options.Keep` to select class 2. A second source with `grid.Count` can write
+the point counts to an extra variable in the same update.
+
+For USGS 3DEP files labelled NAD83, identify the NAD83(2011) realization in
+`Options.Frame`. Provide the geoid grids in `Options.Geoids` when converting
+NAVD88 heights into the layer's vertical datum. The adapter uses the file's
+CRS and vertical datum unless the options override them.
 
 ## What an update does
 
@@ -245,7 +259,6 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 | Missing | Why | What it needs |
 | --- | --- | --- |
-| Point-cloud sources | The adapter is in progress | `source/copcsrc`, placing points with copc-go after a datum shift |
 | Other datum shifts | geozarr-go shifts from NAD83(2011) and the ITRF and WGS 84 realizations only | A source in another frame, such as NAD83 (1986) or ETRS89, is refused. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
