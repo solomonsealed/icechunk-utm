@@ -39,6 +39,20 @@ The grid is fixed before any data is written, and recorded in the root's
   is per layer. A source in another frame is shifted into it, positions and heights,
   as PROJ shifts them, or refused. A source in plain WGS 84 is taken as it is.
 
+### Grid reference tests
+
+The Phase 1 port kept `utm-grid`'s test cases and expected values in
+[`space/space_test.go`](space/space_test.go). The tests from
+`TestPrimaryUsesFloorNotTruncation` through `TestSquareNames` are the golden
+vectors for version 1. They cover zone selection, identifiers and CRS labels,
+strip and cap overlap, resolution levels, array shapes, cell and chunk edges,
+partial chunks, and square names.
+
+Run `go test ./space` from the repository root. It also runs
+`TestAgainstRecordedPROJ`, which separately compares cell centres, forward and
+inverse projection, scale and convergence with recorded PROJ values in all
+62 zones.
+
 ## The repository
 
 ```txt
