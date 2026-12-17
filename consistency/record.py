@@ -6,9 +6,11 @@
     python consistency/record.py flags     # flags/: a repository, and a copy with a feature flag set
     python consistency/record.py copernicus [dir]  # copernicus_*, copernicus.json (needs gdalwarp, gdal_translate)
     python consistency/record.py datum     # grids/*.gtx, datum.json
+    python consistency/record.py copc      # copc_points.copc.laz, copc_*.bin, copc.json (needs Docker)
 """
 import json
 import math
+import os
 import pathlib
 import random
 import shutil
@@ -291,6 +293,91 @@ def record_datum():
     print(f"{len(points)} points, {len(cells)} cells: {operations}")
 
 
+PDAL = "pdal/pdal@sha256:30c27e405147a0e160d24b4fa7a4d567b15644ea5b34ab1f20ff9c544eee9012"
+
+
+def pdal(pipeline, data):
+    """Runs a PDAL pipeline in Docker, with data at /data, and the synthetic geoid grids in place of
+    GEOID18's and EGM2008's: PROJ's network is off, so it doesn't fetch the real ones."""
+    subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-i", "-v", f"{data}:/data", "-v", f"{(OUT / 'grids').resolve()}:/grids:ro",
+                    "-e", "PROJ_NETWORK=OFF", "-e", "PROJ_DATA=/opt/conda/envs/pdal/share/proj:/grids",
+                    PDAL, "pdal", "pipeline", "--stdin"], input=json.dumps(pipeline).encode(), check=True)
+
+
+def g2296_utm(zone):
+    """WGS 84 (G2296) / UTM zone, with EGM2008 heights: the grid's frame, as PROJ names its parts."""
+    utm = pyproj.crs.ProjectedCRS(pyproj.crs.coordinate_operation.UTMConversion(zone), geodetic_crs=pyproj.CRS("EPSG:10606"),
+                                  name=f"WGS 84 (G2296) / UTM zone {zone}N")
+    return pyproj.crs.CompoundCRS(f"{utm.name} + EGM2008 height", [utm, pyproj.CRS("EPSG:3855")])
+
+
+def record_copc():
+    """PDAL's grids of a synthetic COPC file across -120°, the 10|11 strip edge, in each zone: the
+    lowest ground point and the count of all points in each 1 m cell, as readers.copc,
+    filters.projpipeline and writers.gdal make them. The file says NAD83 / UTM zone 11N and NAVD88
+    heights, as USGS 3DEP's do, and is read as NAD83(2011), at epoch 2020.0, with EGM2008 heights,
+    through the synthetic grids that record.py datum writes."""
+    rng = np.random.default_rng(4)
+    n = 4800
+    x = 240_170 + 60 * rng.random(n)  # -120° is at 240,200 m
+    y = 4_321_040 + 40 * rng.random(n)
+    z = 1500 + 0.02 * (x - 240_170) + 0.01 * (y - 4_321_040) + 0.3 * np.sin(x / 3) * np.cos(y / 4)
+    cls = np.where(rng.random(n) < 0.3, 5, 2)
+    z = np.where(cls == 5, z + 2 + 12 * rng.random(n), z)
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(f"{tmp}/points.txt", "w") as f:
+            f.write("X,Y,Z,Classification\n")
+            for row in zip(x, y, z, cls):
+                f.write("%.2f,%.2f,%.2f,%d\n" % row)
+        pdal([{"type": "readers.text", "filename": "/data/points.txt", "override_srs": "EPSG:26911+5703"},
+              {"type": "writers.copc", "filename": "/data/copc_points.copc.laz",
+               "scale_x": 0.01, "scale_y": 0.01, "scale_z": 0.01, "offset_x": 240_000, "offset_y": 4_321_000, "offset_z": 0}], tmp)
+        shutil.copy(f"{tmp}/copc_points.copc.laz", OUT / "copc_points.copc.laz")
+        meta = dict(PROJ=pyproj.proj_version_str, Zones=[])
+        pyproj.datadir.append_data_dir(str((OUT / "grids").resolve()))
+        pyproj.network.set_network_enabled(False)
+        for zone in (10, 11):
+            target = g2296_utm(zone)
+            to_zone = pyproj.Transformer.from_crs("EPSG:6340+5703", target, always_xy=True, only_best=True)
+            epoch = 2020.0
+            zx, zy, _, _ = to_zone.transform(x, y, z, np.full(n, epoch), errcheck=True)
+            operation = to_zone.get_last_used_operation()
+            # GDAL's automatic operation selection can fail with the synthetic grids. Use the
+            # pipeline PROJ selected above, binding the checked-in grids and epoch explicitly.
+            pipeline = operation.definition.replace("proj=pipeline", f"proj=pipeline step proj=set v_4={epoch}", 1)
+            pipeline = pipeline.replace("us_noaa_g2018u0.tif", "/grids/g2018u0.gtx")
+            pipeline = pipeline.replace("us_nga_egm08_25.tif", "/grids/egm08_25.gtx")
+            assert "/grids/g2018u0.gtx" in pipeline and "/grids/egm08_25.gtx" in pipeline
+            # The cells in reach of the points: 1 m cells on the zone's lattice.
+            x0, y0 = math.floor(zx.min()) - 3, math.floor(zy.min()) - 3
+            width, height = math.ceil(zx.max()) + 3 - x0, math.ceil(zy.max()) + 3 - y0
+            out = dict(Zone=f"{zone:02d}", X0=x0, Y0=y0, Width=width, Height=height)
+            for stat, keep in (("min", True), ("count", False)):
+                stages = [{"type": "readers.copc", "filename": "/data/copc_points.copc.laz"},
+                          {"type": "filters.projpipeline", "coord_op": pipeline, "out_srs": target.to_wkt()}]
+                if keep:
+                    stages.append({"type": "filters.range", "limits": "Classification[2:2]"})
+                stages.append({"type": "writers.gdal", "filename": f"/data/{stat}.tif", "resolution": 1, "output_type": stat,
+                               "origin_x": x0, "origin_y": y0, "width": width, "height": height, "data_type": "double"})
+                pdal(stages, tmp)
+                with rasterio.open(f"{tmp}/{stat}.tif") as ds:
+                    grid = ds.read(1, masked=True).filled(np.nan)
+                    assert ds.transform.c == x0 and ds.transform.f == y0 + height and grid.shape == (height, width)
+                name = f"copc_{zone}_{stat}.bin"
+                if stat == "count":
+                    (OUT / name).write_bytes(np.nan_to_num(grid).astype("<u2").tobytes())
+                else:
+                    (OUT / name).write_bytes(grid.astype("<f8").tobytes())
+                out[stat.capitalize()] = name
+            meta["Zones"].append(out)
+    version = subprocess.run(["docker", "run", "--rm", "--network", "none", PDAL, "pdal", "--version"],
+                             capture_output=True, text=True, check=True).stdout
+    meta["PDAL"] = [line for line in version.splitlines() if line.startswith("pdal ")][0]
+    (OUT / "copc.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print("copc recorded", meta)
+
+
 if __name__ == "__main__":
     {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags,
-     "copernicus": record_copernicus, "datum": record_datum}[sys.argv[1]](*sys.argv[2:])
+     "copernicus": record_copernicus, "datum": record_datum, "copc": record_copc}[sys.argv[1]](*sys.argv[2:])

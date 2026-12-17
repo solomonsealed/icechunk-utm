@@ -1,0 +1,24 @@
+{
+ "PROJ": "9.8.1",
+ "Zones": [
+  {
+   "Zone": "10",
+   "X0": 759765,
+   "Y0": 4321035,
+   "Width": 68,
+   "Height": 50,
+   "Min": "copc_10_min.bin",
+   "Count": "copc_10_count.bin"
+  },
+  {
+   "Zone": "11",
+   "X0": 240165,
+   "Y0": 4321037,
+   "Width": 67,
+   "Height": 47,
+   "Min": "copc_11_min.bin",
+   "Count": "copc_11_count.bin"
+  }
+ ],
+ "PDAL": "pdal 2.10.2 (git-version: 11cc07)"
+}
