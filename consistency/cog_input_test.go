@@ -46,11 +46,7 @@ func TestCOGInputAgainstRecordedGdalwarp(t *testing.T) {
 	var fixture struct {
 		Rows, Cols int
 		Transform  [6]float64
-		Targets    []struct {
-			Kernel, Zone, Level, File string
-			X0, Y1                    float64
-			Size                      int
-		}
+		Targets    []gdalWarp
 	}
 	raw, err := os.ReadFile("testdata/warp.json")
 	if err != nil {
@@ -120,66 +116,92 @@ func TestCOGInputAgainstRecordedGdalwarp(t *testing.T) {
 			continue
 		}
 		t.Run(target.Zone, func(t *testing.T) {
-			z, err := space.ParseZone(target.Zone)
-			if err != nil {
-				t.Fatal(err)
-			}
-			level, err := space.ParseLevel(target.Level)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Chunks[z] == 0 {
+			w := target.window(t)
+			if res.Chunks[w.Zone] == 0 {
 				t.Fatal("the COG wrote no chunks to the zone")
 			}
-			layout := space.Layout{Zone: z, Level: level}
-			half := level.Cell() / 2
-			row, col, ok := layout.CellOf(target.X0+half, target.Y1-half)
-			if !ok {
-				t.Fatal("GDAL target falls outside the zone array")
-			}
-			size := uint64(target.Size)
-			w := space.Window{Zone: z, Level: level, Row: row, Col: col, Rows: size, Cols: size}
-			piece, err := reader.ReadWindow(ctx, layer.Name, w, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want, err := os.ReadFile(filepath.Join("testdata", target.File))
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := piece.Float64s()
-			if len(want) != len(got)*4 {
-				t.Fatalf("got %d cells for %d bytes of GDAL results", len(got), len(want))
-			}
-			held := make([]bool, len(got))
-			for i := range held {
-				held[i] = true
-			}
-			w.ClearUnheld(held)
-
-			both, differentMask := 0, 0
-			var sum, squares float64
-			for i, v := range got {
-				wantValue := float64(math.Float32frombits(binary.LittleEndian.Uint32(want[i*4:])))
-				expected := held[i] && !math.IsNaN(wantValue)
-				present := !math.IsNaN(v)
-				if present != expected {
-					differentMask++
-				} else if present {
-					d := v - wantValue
-					sum += d
-					squares += d * d
-					both++
-				}
-			}
-			if both < 1000 {
-				t.Fatalf("only %d populated cells in common with GDAL", both)
-			}
-			mean := sum / float64(both)
-			sd := math.Sqrt(squares/float64(both) - mean*mean)
-			if math.Abs(mean) > 0.01 || sd > 0.05 || differentMask > both/50 {
-				t.Errorf("%d cells: mean %g, standard deviation %g, mismatched masks %d", both, mean, sd, differentMask)
-			}
+			target.check(t, reader, layer.Name, w, 0.05)
 		})
+	}
+}
+
+// gdalWarp is a window gdalwarp warped a source onto, as consistency/record.py
+// records it.
+type gdalWarp struct {
+	Kernel, Zone, Level, File string
+	X0, Y1                    float64
+	Size                      int
+}
+
+// window returns the window of the zone's array gdalwarp filled.
+func (g gdalWarp) window(t *testing.T) space.Window {
+	t.Helper()
+	z, err := space.ParseZone(g.Zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	level, err := space.ParseLevel(g.Level)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := space.Layout{Zone: z, Level: level}
+	half := level.Cell() / 2
+	row, col, ok := layout.CellOf(g.X0+half, g.Y1-half)
+	if !ok {
+		t.Fatal("GDAL target falls outside the zone array")
+	}
+	if layout.XEdge(col) != g.X0 || layout.YEdge(row) != g.Y1 {
+		t.Fatalf("GDAL target (%g, %g) isn't on the edges of %s cells", g.X0, g.Y1, level)
+	}
+	size := uint64(g.Size)
+	return space.Window{Zone: z, Level: level, Row: row, Col: col, Rows: size, Cols: size}
+}
+
+// check compares the values r reads in w with gdalwarp's, among the cells the
+// zone holds: the mean and standard deviation of the differences where both
+// have a value, which may be at most sd, and the cells only one of them has.
+func (g gdalWarp) check(t *testing.T, r *utmdb.Reader, layer string, w space.Window, sd float64) {
+	t.Helper()
+	piece, err := r.ReadWindow(t.Context(), layer, w, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join("testdata", g.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := piece.Float64s()
+	if len(want) != len(got)*4 {
+		t.Fatalf("got %d cells for %d bytes of GDAL results", len(got), len(want))
+	}
+	held := make([]bool, len(got))
+	for i := range held {
+		held[i] = true
+	}
+	w.ClearUnheld(held)
+
+	both, differentMask := 0, 0
+	var sum, squares float64
+	for i, v := range got {
+		wantValue := float64(math.Float32frombits(binary.LittleEndian.Uint32(want[i*4:])))
+		expected := held[i] && !math.IsNaN(wantValue)
+		present := !math.IsNaN(v)
+		if present != expected {
+			differentMask++
+		} else if present {
+			d := v - wantValue
+			sum += d
+			squares += d * d
+			both++
+		}
+	}
+	if both < 1000 {
+		t.Fatalf("only %d populated cells in common with GDAL", both)
+	}
+	mean := sum / float64(both)
+	spread := math.Sqrt(squares/float64(both) - mean*mean)
+	t.Logf("%d cells: mean %.5f, standard deviation %.5f, mismatched masks %d", both, mean, spread, differentMask)
+	if math.Abs(mean) > 0.01 || spread > sd || differentMask > both/50 {
+		t.Errorf("%d cells: mean %g, standard deviation %g, mismatched masks %d", both, mean, spread, differentMask)
 	}
 }
