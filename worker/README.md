@@ -112,12 +112,41 @@ runs on staging, with CPU time from `wrangler tail`:
 | 300 | 237 | replace | 204 s | 4 min 30 s | 0.86 s |
 | 300 | 237 | add | 226 s | 5 min 25 s | 0.95 s |
 
-`add` reads every chunk before writing it, so it is the costliest merge. The CPU
-a chunk takes varies by about half between runs of the same job, and was highest
-in the two 300-chunk runs, which ran one after the other. Whether the cost grows
-faster than the job, or those runs were on a slower machine, isn't known yet: a
-native comparison of 100 and 300 chunks under the Worker's memory limit would
-tell. 300 chunks left too little room under the limit, so `MAX_CHUNKS` is 200.
+`add` reads every chunk before writing it. The two 300-chunk staging runs used
+the most CPU per chunk and left too little room under the limit, so `MAX_CHUNKS`
+is 200.
+
+Run the same plane jobs against an in-memory grid from the repository root.
+The benchmark seeds the area before timing, updates one chunk at a time, and
+uses the Worker's 96 MiB Go memory limit and 32 MiB Icechunk cache.
+
+```sh
+GOWORK=off go test ./worker/job -run '^$' -bench '^BenchmarkJobSize$' -benchtime=1x -cpu=1 -count=3 -timeout=45m
+```
+
+The following medians are from three native runs at `086822d` on an AMD Ryzen 7
+3700X with Go 1.27.5 on linux/amd64. Time is process CPU per chunk written.
+
+| Chunks covered | Written | Replace (ms) | Add (ms) |
+| ---: | ---: | ---: | ---: |
+| 100 | 83 | 251 | 273 |
+| 200 | 163 | 264 | 287 |
+| 300 | 237 | 275 | 298 |
+| 400 | 314 | 284 | 302 |
+
+From 100 to 400 covered chunks, native CPU per written chunk rose by about
+13% for replace and 11% for add in this series. In one Node/WebAssembly pass,
+it rose from 658 to 742 ms for replace and from 712 to 774 ms for add.
+
+On `8f45c46`, profiled `add` runs at 100 and 400 covered chunks used 196 and
+224 ms of CPU per written chunk. Inverse projection accounted for 78% and 79%
+of sampled CPU, including the seeding pass. The heap profiles attributed most
+allocations to Zarr array buffers and Blosc compression and decoding. Total
+sampled allocations rose about 3.7 times for 3.8 times as many written chunks.
+GC took less than 1 ms per chunk and the update returned within 5 ms of its
+final chunk put in both runs. The local runs show a modest increase in CPU per
+chunk. The staging times also reflect the Worker runtime, R2 and the data
+already in the staging repository.
 
 **Killed.** Lower `limits.cpu_ms` in `wrangler.jsonc` below the job's CPU time
 and deploy, then run `killed`. It sends a job that adds 1 and follows it. When
