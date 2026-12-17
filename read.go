@@ -3,6 +3,7 @@ package utmdb
 import (
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	geozarr "github.com/solomonsealed/geozarr-go"
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/icezarr"
+	"github.com/solomonsealed/icechunk-go/storage"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
 	zarr "github.com/solomonsealed/zarr-go"
@@ -26,6 +28,29 @@ type Reader struct {
 	layers map[string]*layerInfo
 }
 
+// OpenReader opens an existing grid for reading at v. If v names a branch or
+// tag, it is resolved once. Grid validation and reads use the same snapshot.
+func OpenReader(ctx context.Context, st storage.Storage, opts *icechunk.Options, v icechunk.Version) (*Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	repo, err := icechunk.Open(ctx, st, opts)
+	if err != nil {
+		return nil, err
+	}
+	s, err := repo.ReadonlySession(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkGrid(s); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &Reader{s: s, layers: map[string]*layerInfo{}}, nil
+}
+
 // Reader opens a branch, tag or snapshot for reading.
 func (db *DB) Reader(ctx context.Context, v icechunk.Version) (*Reader, error) {
 	s, err := db.repo.ReadonlySession(ctx, v)
@@ -33,6 +58,14 @@ func (db *DB) Reader(ctx context.Context, v icechunk.Version) (*Reader, error) {
 		return nil, err
 	}
 	return &Reader{s: s, layers: map[string]*layerInfo{}}, nil
+}
+
+// SnapshotID returns the concrete snapshot this reader opened.
+func (r *Reader) SnapshotID() icechunk.SnapshotID { return r.s.SnapshotID() }
+
+// Ancestry lists this reader's snapshot and its ancestors, newest first.
+func (r *Reader) Ancestry(ctx context.Context) iter.Seq2[icechunk.SnapshotInfo, error] {
+	return r.s.Repository().Ancestry(ctx, icechunk.AtSnapshot(r.SnapshotID()))
 }
 
 func (r *Reader) layer(name string) (*layerInfo, error) {
