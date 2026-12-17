@@ -78,7 +78,7 @@ is seamless across zones.
 
 | Package | Contents |
 | --- | --- |
-| `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
+| `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `Ingest`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
 | `space` | The grid as maths: zones, ladder, layouts, windows, `Cover`, `Fit`, overlap, cell area, convergence, meshes |
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
 | `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
@@ -101,6 +101,24 @@ is seamless across zones.
    new tip.
 
 Changing one cell reads one chunk and writes one chunk, and a test holds it to that.
+
+## Bulk ingest
+
+A global source is too big for one commit. `Ingest` commits once per zone, a few
+zones at once, so a crash loses at most the zones in progress:
+
+```go
+lock, err := os.ReadFile("copernicus-dem-30.lock.json") // the source's files and checksums
+res, err := db.Ingest(ctx, utmdb.Patch{Layer: "elevation", Source: src}, &utmdb.IngestOptions{
+	Source: "copernicus-dem-30", Lock: lock, ZoneConcurrency: 4,
+})
+```
+
+Each zone's commit records the lock's hash on the layer's group in that zone. Run
+the same call again after a failure, and it skips the zones that finished. The lock
+is stored once, as `sources/<source>/<hash>.lock.json`. Commit metadata holds only
+its hash. Once every zone is done, `Ingest` tags the tip `ingest/<source>/<date>`.
+Rebuild overviews after it, then cut a release tag such as `v2026.12`.
 
 ## What it costs
 
