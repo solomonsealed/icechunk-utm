@@ -102,6 +102,27 @@ is seamless across zones.
 
 Changing one cell reads one chunk and writes one chunk, and a test holds it to that.
 
+## What promotion does
+
+Ingest can write to a staging repository, which `Promote` then copies to the target
+object by object, unchanged, so snapshot ids, branches and tags survive.
+
+1. The target is empty, or staging was copied from it, with `Promote`, and has only
+   added to it since. A target with a commit, branch or tag of its own is refused
+   with `ErrDiverged`, and left as it was.
+2. It copies the chunks, manifests, transaction logs and snapshots the target lacks,
+   in that order, so a snapshot reaches the target only after what it refers to. Then
+   it copies the `overwritten/` copies of `repo`, which hold the operations log.
+3. It replaces the target's `repo` last, with a conditional write, after keeping a
+   copy of it in `overwritten/`. Until then, readers see the target as it was. If the
+   target gained history of its own meanwhile, the promotion is refused, so a commit
+   made there is never dropped.
+4. It never rewrites or deletes an object, so a promotion that failed can run again,
+   and copies only what it hadn't.
+
+Everything under staging's prefixes is copied, garbage included. Neither repository
+may be expired or garbage collected while a promotion runs.
+
 ## What it costs
 
 Measured in Node on an Apple M1, with objects in memory, a 64 MiB Go memory limit and
@@ -126,6 +147,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
+| Landing a scratch branch on `main` only if `main` hasn't moved | icechunk-go's `ResetBranch` doesn't check where the branch is | A `ResetBranch` that takes the snapshot the branch must be at, as upstream's `reset_branch` takes `from_snapshot_id` |
 
 Other things to know:
 
