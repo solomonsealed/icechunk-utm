@@ -124,6 +124,25 @@ command's flags.
 
 Changing one cell reads one chunk and writes one chunk, and a test holds it to that.
 
+## Cloud Optimized GeoTIFF inputs
+
+Open a single-band COG with [GeoZarr's `cogsrc`](https://github.com/solomonsealed/geozarr-go/tree/main/cogsrc)
+and use its pixel variable as a raster source. Declare the vertical datum when
+the file leaves it out. For example, Copernicus DEM elevations use EGM2008.
+
+```go
+ds, err := cogsrc.Open(ctx, store, key, nil)
+if err != nil {
+    return err
+}
+frame := space.Frame{Horizontal: space.WGS84, Vertical: "EGM2008"}
+src, err := source.NewRaster(ctx, ds, cogsrc.DataName, &source.RasterOptions{Frame: &frame})
+if err != nil {
+    return err
+}
+_, err = db.Update(ctx, nil, utmdb.Patch{Layer: "elevation", Source: src})
+```
+
 ## Bulk ingest
 
 A global source is too big for one commit. `Ingest` commits once per zone, a few
@@ -161,7 +180,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 | Missing | Why | What it needs |
 | --- | --- | --- |
-| COG and point-cloud sources | Input adapters are in progress | GeoZarr's `cogsrc` and point placement in copc-go |
+| Point-cloud sources | The adapter is in progress | Point placement in copc-go and datum shifts |
 | Datum shifts | geozarr-go doesn't apply them | A source in another frame is refused until then. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
