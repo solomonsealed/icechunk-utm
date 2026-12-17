@@ -168,7 +168,10 @@ object by object, unchanged, so snapshot ids, branches and tags survive.
 
 1. The target is empty, or staging was copied from it, with `Promote`, and has only
    added to it since. A target with a commit, branch or tag of its own is refused
-   with `ErrDiverged`, and left as it was.
+   with `ErrDiverged`, and left as it was. So is one whose config or feature flags
+   aren't staging's: change them on the target, before staging is copied from it or
+   after a promotion, never in staging. The target takes staging's operations log,
+   which continues its own.
 2. It copies the chunks, manifests, transaction logs and snapshots the target lacks,
    in that order, so a snapshot reaches the target only after what it refers to. Then
    it copies the `overwritten/` copies of `repo`, which hold the operations log.

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -15,9 +16,11 @@ import (
 )
 
 // ErrDiverged means a promotion's target has history its staging repository
-// doesn't: a commit, branch or tag of its own, or another first snapshot.
-// Promoting would drop it, so nothing is promoted.
-var ErrDiverged = errors.New("utmdb: target has history staging doesn't")
+// doesn't: a commit, branch or tag of its own, or another first snapshot. Or
+// the two differ in config or feature flags, which staging must not change.
+// Promoting would drop the target's history or settings, so nothing is
+// promoted.
+var ErrDiverged = errors.New("utmdb: target has diverged from staging")
 
 // PromoteOptions tunes Promote.
 type PromoteOptions struct {
@@ -52,7 +55,10 @@ const promoteTries = 5
 // The target is empty, or holds an earlier state of the same repository:
 // staging was copied from it, with Promote, and has only added to it since.
 // A target with history of its own is refused with ErrDiverged, also when that
-// history is committed while Promote runs, and is left as it was.
+// history is committed while Promote runs, and is left as it was. So is one
+// whose config or feature flags aren't staging's: change them on the target,
+// before staging is copied from it or after a promotion, never in staging.
+// The target takes staging's operations log, which continues its own.
 //
 // It copies the chunks, manifests, transaction logs and snapshots that the
 // target lacks, then the copies of earlier repo objects that hold the
@@ -204,7 +210,8 @@ func repoInfo(ctx context.Context, raw []byte, which string) (*icechunk.RepoInfo
 // promotable checks that replacing the target's repo object, old, with
 // staging's loses nothing: staging lists every snapshot the target does, the
 // same, each of the target's branches is where staging's is or behind it, and
-// its tags are staging's. An empty target is promotable.
+// its tags are staging's. The two must also have the same config and feature
+// flags. An empty target is promotable.
 func promotable(ctx context.Context, old []byte, src *icechunk.RepoInfo) error {
 	if old == nil {
 		return nil
@@ -247,11 +254,23 @@ func promotable(ctx context.Context, old []byte, src *icechunk.RepoInfo) error {
 			return fmt.Errorf("%w: tag %s was deleted on the target", ErrDiverged, name)
 		}
 	}
+	if !reflect.DeepEqual(dst.Config, src.Config) {
+		return fmt.Errorf("%w: staging's config isn't the target's", ErrDiverged)
+	}
+	if !sameFlags(dst.EnabledFeatureFlags, src.EnabledFeatureFlags) || !sameFlags(dst.DisabledFeatureFlags, src.DisabledFeatureFlags) {
+		return fmt.Errorf("%w: staging enables feature flags %v and disables %v, the target %v and %v", ErrDiverged,
+			src.EnabledFeatureFlags, src.DisabledFeatureFlags, dst.EnabledFeatureFlags, dst.DisabledFeatureFlags)
+	}
 	return nil
 }
 
 func sameID(a, b *icechunk.SnapshotID) bool {
 	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+// sameFlags reports whether two lists of feature flags hold the same flags.
+func sameFlags(a, b []uint16) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 // descends reports whether snapshot id is from or descends from it.

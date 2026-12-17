@@ -3,14 +3,17 @@
     python consistency/record.py proj      # consistency/testdata/proj_cells.json
     python consistency/record.py warp      # warp_*.bin, warp.json (needs gdalwarp on the PATH)
     python consistency/record.py overview  # overview_*.bin, overview.json (needs gdaladdo)
+    python consistency/record.py flags     # flags/: a repository, and a copy with a feature flag set
 """
 import json
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
 
+import icechunk
 import numpy as np
 import pyproj
 import rasterio
@@ -141,5 +144,16 @@ def record_overview():
     print("overviews recorded")
 
 
+def record_flags():
+    """A repository icechunk-python creates, and a copy of it that then disables create_tag."""
+    out = OUT / "flags"
+    shutil.rmtree(out, ignore_errors=True)
+    icechunk.Repository.create(icechunk.local_filesystem_storage(str(out / "target")))
+    shutil.copytree(out / "target", out / "staging")
+    repo = icechunk.Repository.open(icechunk.local_filesystem_storage(str(out / "staging")))
+    repo.set_feature_flag("create_tag", False)
+    print("flags recorded", repo.disabled_feature_flags())
+
+
 if __name__ == "__main__":
-    {"proj": record_proj, "warp": record_warp, "overview": record_overview}[sys.argv[1]]()
+    {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags}[sys.argv[1]]()

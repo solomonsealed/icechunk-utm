@@ -42,6 +42,7 @@ To re-record, with GDAL's `gdalwarp` and `gdaladdo` on the PATH:
 .venv/bin/python consistency/record.py proj
 .venv/bin/python consistency/record.py warp
 .venv/bin/python consistency/record.py overview
+.venv/bin/python consistency/record.py flags
 ```
 
 ## Not checked yet
