@@ -434,6 +434,70 @@ func TestConflictRules(t *testing.T) {
 }
 
 // Writers on one chunk all land: a conflict re-runs the update from the new tip.
+func TestUpdateExpectedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Repository().LookupBranch(ctx, db.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell := space.Box{West: 15, South: 47, East: 15, North: 47}
+	other := space.Box{West: 15, South: 48, East: 15, North: 48}
+	first, err := db.Update(ctx, &UpdateOptions{Job: "first", ExpectedSnapshot: before},
+		Patch{Layer: elevation.Name, Source: arrayCell{cell, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := db.Update(ctx, &UpdateOptions{Job: "first", ExpectedSnapshot: before})
+	if err != nil || !again.AlreadyApplied || again.Snapshot != first.Snapshot {
+		t.Fatalf("retried job returned %+v, %v", again, err)
+	}
+
+	assertConflict := func(err error, expected, actual icechunk.SnapshotID) {
+		t.Helper()
+		conflict, ok := errors.AsType[*icechunk.ConflictError](err)
+		if !ok || !errors.Is(err, icechunk.ErrConflict) || conflict.Expected != expected || conflict.Actual != actual {
+			t.Fatalf("expected conflict from tip %s to %s, got %v", expected, actual, err)
+		}
+	}
+	_, err = db.Update(ctx, &UpdateOptions{ExpectedSnapshot: before},
+		Patch{Layer: elevation.Name, Source: source.Func{Box: cell, At: func(float64, float64) (float64, bool) {
+			t.Fatal("a stale update sampled its source")
+			return 0, false
+		}}})
+	assertConflict(err, before, first.Snapshot)
+
+	// Move the tip on a different chunk while the expected-tip update samples.
+	// A normal Update could rebase across this write.
+	var concurrent *Result
+	var once sync.Once
+	_, err = db.Update(ctx, &UpdateOptions{ExpectedSnapshot: first.Snapshot},
+		Patch{Layer: elevation.Name, Source: source.Func{
+			Box: space.Box{West: 14.999, South: 46.999, East: 15.001, North: 47.001},
+			At: func(float64, float64) (float64, bool) {
+				once.Do(func() {
+					var err error
+					concurrent, err = db.Update(ctx, nil, Patch{Layer: elevation.Name, Source: arrayCell{other, 2}})
+					if err != nil {
+						t.Fatal(err)
+					}
+				})
+				return 3, true
+			},
+		}})
+	if concurrent == nil {
+		t.Fatal("the update never sampled its source")
+	}
+	assertConflict(err, first.Snapshot, concurrent.Snapshot)
+	tip, err := db.Repository().LookupBranch(ctx, db.Branch)
+	if err != nil || tip != concurrent.Snapshot {
+		t.Fatalf("branch tip = %s, %v, want %s", tip, err, concurrent.Snapshot)
+	}
+}
+
 func TestConcurrentUpdatesLoseNothing(t *testing.T) {
 	db := newDB(t)
 	if err := db.CreateLayer(ctx, elevation); err != nil {

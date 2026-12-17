@@ -60,6 +60,11 @@ type UpdateOptions struct {
 	Metadata map[string]any
 	// Concurrency is the chunks worked on at once. 1 if zero, as in a Worker.
 	Concurrency int
+	// ExpectedSnapshot requires the branch tip used to prepare the patches.
+	// With a nonzero ID, a changed tip returns icechunk.ErrConflict and
+	// Update does not retry or rebase. An already committed Job is still
+	// returned normally.
+	ExpectedSnapshot icechunk.SnapshotID
 	// MaxChunks, if set, is the most chunks the update may cover: counted from
 	// the bounds of its sources, which bounds the chunks it writes. A larger
 	// update fails with ErrTooLarge before anything is read or written, as a
@@ -87,8 +92,9 @@ const (
 
 // Update applies patches in one atomic commit: a patch across a zone boundary
 // appears in both zones or in neither. A conflict means another commit wrote
-// the same chunk, so the update re-runs from the new tip. Overviews aren't
-// touched: RebuildOverviews catches them up in a commit of its own.
+// the same chunk, so the update re-runs from the new tip. ExpectedSnapshot
+// requires the original tip instead. RebuildOverviews updates overviews in
+// a separate commit.
 func (db *DB) Update(ctx context.Context, opts *UpdateOptions, patches ...Patch) (*Result, error) {
 	if opts == nil {
 		opts = &UpdateOptions{}
@@ -122,6 +128,9 @@ func (db *DB) Update(ctx context.Context, opts *UpdateOptions, patches ...Patch)
 	}
 	if len(raw) > maxMetadata {
 		return nil, fmt.Errorf("%w: %d bytes, over %d", ErrMetadata, len(raw), maxMetadata)
+	}
+	if opts.ExpectedSnapshot != (icechunk.SnapshotID{}) {
+		return db.apply(ctx, opts, md, patches)
 	}
 	for attempt := 1; ; attempt++ {
 		res, err := db.apply(ctx, opts, md, patches)
@@ -166,6 +175,10 @@ func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any,
 	s, err := db.repo.WritableSession(ctx, db.Branch)
 	if err != nil {
 		return nil, err
+	}
+	checkTip := opts.ExpectedSnapshot != (icechunk.SnapshotID{})
+	if checkTip && s.SnapshotID() != opts.ExpectedSnapshot {
+		return nil, &icechunk.ConflictError{Branch: db.Branch, Expected: opts.ExpectedSnapshot, Actual: s.SnapshotID()}
 	}
 	res := &Result{Chunks: map[space.Zone]int{}}
 	layers := map[string]*layerInfo{}
@@ -212,7 +225,7 @@ func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any,
 		slices.Sort(names)
 		msg = fmt.Sprintf("update %s: %d chunks", strings.Join(names, ", "), total)
 	}
-	id, err := s.Commit(ctx, msg, &icechunk.CommitOptions{Rebase: true, Metadata: md})
+	id, err := s.Commit(ctx, msg, &icechunk.CommitOptions{Rebase: !checkTip, Metadata: md})
 	if errors.Is(err, icechunk.ErrNoChanges) { // only erased what wasn't there
 		return &Result{Chunks: map[space.Zone]int{}}, nil
 	}
