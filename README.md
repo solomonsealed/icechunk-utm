@@ -220,11 +220,48 @@ object by object, unchanged, so snapshot ids, branches and tags survive.
    copy of it in `overwritten/`. Until then, readers see the target as it was. If the
    target gained history of its own meanwhile, the promotion is refused, so a commit
    made there is never dropped.
-4. It never rewrites or deletes an object, so a promotion that failed can run again,
-   and copies only what it hadn't.
+4. The copied objects are immutable. A retry transfers only the keys the target
+   still lacks.
 
-Everything under staging's prefixes is copied, garbage included. Neither repository
-may be expired or garbage collected while a promotion runs.
+Everything under staging's prefixes is copied, including unreachable objects.
+
+### Promotion runbook
+
+1. Pause target writers and wait for in-flight commits to finish. For a Worker
+   queue, pause delivery and check that no job is still running. Record the
+   target snapshot and use a separate, empty repository to fork from it with
+   `utmdb.Promote(ctx, staging, target, nil)`. Open staging and verify that its
+   `main` resolves to the recorded snapshot. Keep expiry and garbage collection
+   paused on both repositories for the life of the fork.
+2. Send writes to staging during ingest, or keep those writers paused if the
+   layer cannot delay visibility until cutover. Readers can continue using the
+   target at its existing snapshot. Finish ingest and rebuild the overviews in
+   staging. Keep repository configuration and feature flags fixed during the
+   fork so the target can take staging's continuing operations log.
+3. Pause staging writes and drain in-flight jobs before the final copy. Record
+   staging's `main` snapshot, release tags and representative reads, including
+   overviews. Keep both repositories frozen and call
+   `utmdb.Promote(ctx, target, staging, nil)`. Open the target afresh and check
+   those snapshots, tags and reads before routing writers back to the target.
+   Retire the staging fork before resuming the target's
+   [expiration runbook](worker/README.md#expiration-runbook).
+4. If a copy is interrupted, check the target with a fresh reader. When the
+   recorded staging snapshot and tags are already visible, finish verifying
+   them. Otherwise retry from the same frozen staging repository. If promotion
+   returns `ErrDiverged`, keep the target's winning history, fork from that
+   target and replay the staged work. Use the same ingest locks and reconcile
+   queued writes before retiring the old fork. If the target expires during a
+   fork, rebuild from a fresh fork and replay the work there too.
+
+Rehearse locally with `go test . -run '^TestPromote' -count=1 -v`. The tests
+exercise a disk-backed target, a retained tag, repeat promotion, interruption,
+and refusal when the target gained its own commit. For a manual rehearsal, use
+separate temporary directories with `storage.NewLocal` for both repositories.
+
+Landing a scratch branch inside one repository requires a conditional reset
+against the recorded `main` snapshot. The pinned Icechunk release predates
+`ResetBranchFrom`. Keep scratch-branch landing pending until a compatible tag
+is available. [Promotion follow-up](https://github.com/solomonsealed/icechunk-utm/issues/18)
 
 ## What it costs
 
