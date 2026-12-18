@@ -9,7 +9,7 @@ tools themselves when they are available.
 | Datum shifts from NAD83(2011) and NAVD88 heights to WGS 84 (G2296) at 2020.0, with EGM2008 and ellipsoidal heights, through synthetic GEOID18 and EGM2008 grids | PROJ 9.8.1, through pyproj, picking its own operations | Recorded, `consistency` tests | 40 points: positions within 0.01 µm, heights within 0.05 µm. 40 cells of a NAD83(2011) raster across the 10\|11 strip edge, through `Update`, within float32's step of PROJ's heights |
 | COPC update with ground minimum and point count on the 1 m lattice across the UTM 10\|11 strip edge | PDAL 2.10.2, with a datum pipeline selected by PROJ 9.8.1 | Recorded, 4,800 synthetic points and the same geoid fixtures as the datum test | Counts match exactly. Across both zones, 5,200 populated height cells match within 0.0001 m. [Public 3DEP replay](public-3dep.md) uses the 17\|18 strip edge. |
 | Bilinear and nearest warps | `gdalwarp -et 0` | Recorded, `warp` tests | Bilinear mean difference 0.0004 m, standard deviation 0.0005 m, on a surface spanning about 2 km |
-| Average and mode overviews, factors 2 and 5 | `gdaladdo` | Recorded, `overview` tests | Average within float32 rounding (1e-4), mode identical |
+| Average and mode overviews, factors 2 and 5 | `gdaladdo` | Recorded, [raster-go/overview tests](https://github.com/solomonsealed/raster-go/tree/f74a666761e49bc6cbf11f19402fdb10ee5a4aa3/overview) | Average within float32 rounding (1e-4), mode identical |
 | Copernicus DEM tiles through `cogsrc` and `source.Raster` into a 25 m layer, in both zones holding the ground beside a strip edge: one in the Alps, one at 70°N, where cells are 3" by 1" | `gdalwarp -r bilinear -et 0` | Recorded, on crops of the tiles; live, `UTM_LIVE` | 70°N: mean difference 0.0002 m, standard deviation 0.0015 m. Alps: mean 0.002 m, standard deviation 0.22 m: see below |
 | A Go-written repository, across every kind of boundary, including overviews and a time series | icechunk-python, xarray, rioxarray, with PROJ deciding where cells are | Live, `UTM_PYTHON` | 45 windows, 1.55 million cells within the storage step |
 | icechunk-python committing on top, and Go reading that and writing on top of it | icechunk-python | Live, `UTM_PYTHON` | Passes |
@@ -59,17 +59,21 @@ reported as incomplete. The `ubuntu-full-3.13.4` image is required, and GDAL's
 nightly `ubuntu-full-latest` advisory: its job can fail, with a warning, while
 the run passes.
 
-To re-record, with GDAL's `gdalwarp`, `gdaladdo` and `gdal_translate` on the PATH:
+To re-record, with GDAL's `gdalwarp` and `gdal_translate` on the PATH:
 
 ```sh
 .venv/bin/python consistency/record.py proj
 .venv/bin/python consistency/record.py warp
-.venv/bin/python consistency/record.py overview
 .venv/bin/python consistency/record.py flags
 .venv/bin/python consistency/record.py copernicus  # reads the tiles over HTTPS, or from a directory given after it
 .venv/bin/python consistency/record.py datum
 .venv/bin/python consistency/record.py copc  # requires Docker
 ```
+
+The overview reductions and their byte-identical gdaladdo recordings now live
+in raster-go. Their [original recorder](https://github.com/solomonsealed/icechunk-utm/blob/20a52f16d6b4098e76f2b4d807aaa4fdb960af08/consistency/record.py)
+is preserved at its recorded source revision. UTM still tests grid rebuilds
+and compares exported overviews with GDAL.
 
 `datum` writes its grids under the names PROJ looks for when GEOID18's and EGM2008's
 are missing, `g2018u0.gtx` and `egm08_25.gtx`, so PROJ reads them in their place.

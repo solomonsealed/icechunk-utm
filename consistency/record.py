@@ -2,7 +2,6 @@
 
     python consistency/record.py proj      # consistency/testdata/proj_cells.json
     python consistency/record.py warp      # warp_*.bin, warp.json (needs gdalwarp on the PATH)
-    python consistency/record.py overview  # overview_*.bin, overview.json (needs gdaladdo)
     python consistency/record.py flags     # flags/: a repository, and a copy with a feature flag set
     python consistency/record.py copernicus [dir]  # copernicus_*, copernicus.json (needs gdalwarp, gdal_translate)
     python consistency/record.py datum     # grids/*.gtx, datum.json
@@ -119,35 +118,6 @@ def record_warp():
             meta["targets"].append(dict(kernel=kernel, zone=zone, level=level, x0=x0, y1=y1, size=size, file=name))
     (OUT / "warp.json").write_text(json.dumps(meta))
     print("warp recorded", meta["targets"])
-
-
-def record_overview():
-    """gdaladdo's average and mode of a known raster at factors 2 and 5."""
-    rng = np.random.default_rng(3)
-    size = 100
-    y, x = np.mgrid[0:size, 0:size]
-    cont = (1000 + 300 * np.sin(x / 7) * np.cos(y / 9) + rng.normal(0, 3, (size, size))).astype("float32")
-    # Classes in blocks with noise, so every 2×2 and 5×5 block has a clear winner most of the time.
-    cat = ((x // 7 + y // 11) % 5 + 1).astype("uint8")
-    flip = rng.random((size, size)) < 0.1
-    cat[flip] = ((cat[flip] + 1) % 5) + 1
-    meta = dict(size=size)
-    (OUT / "overview_float.bin").write_bytes(cont.tobytes())
-    (OUT / "overview_cat.bin").write_bytes(cat.tobytes())
-    with tempfile.TemporaryDirectory() as tmp:
-        for name, arr, method, dtype in (("float", cont, "average", "float32"), ("cat", cat, "mode", "uint8")):
-            for f in (2, 5):
-                path = f"{tmp}/{name}{f}.tif"
-                with rasterio.open(path, "w", driver="GTiff", width=size, height=size, count=1, dtype=dtype,
-                                   crs="EPSG:32633", transform=Affine(10, 0, 500_000, 0, -10, 5_000_000)) as ds:
-                    ds.write(arr, 1)
-                subprocess.run(["gdaladdo", "-q", "-r", method, path, str(f)], check=True)
-                with rasterio.open(path, OVERVIEW_LEVEL=0) as ds:
-                    out = ds.read(1)
-                assert out.shape == (size // f, size // f), out.shape
-                (OUT / f"overview_{name}_{method}_{f}.bin").write_bytes(out.tobytes())
-    (OUT / "overview.json").write_text(json.dumps(meta))
-    print("overviews recorded")
 
 
 def record_flags():
@@ -381,5 +351,5 @@ def record_copc():
 
 
 if __name__ == "__main__":
-    {"proj": record_proj, "warp": record_warp, "overview": record_overview, "flags": record_flags,
+    {"proj": record_proj, "warp": record_warp, "flags": record_flags,
      "copernicus": record_copernicus, "datum": record_datum, "copc": record_copc}[sys.argv[1]](*sys.argv[2:])
