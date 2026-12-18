@@ -24,6 +24,12 @@ type Source = interface {
 	// Bounds is a box in WGS 84 holding everything the source can answer.
 	// Sources whose footprint depends on the cell size can additionally
 	// implement BoundsAt(context.Context, space.Level) (space.Box, error).
+	// A sparse source can instead implement
+	// CoverageAt(context.Context, space.Level) ([]space.Box, error), returning
+	// conservative WGS 84 footprints whose union holds every cell it answers
+	// at that level. The planner visits each intersecting chunk once, including
+	// the rest of that chunk, so Fill must leave cells without source data
+	// invalid, including gaps between footprints. An empty union has no work.
 	Bounds(ctx context.Context) (space.Box, error)
 	// Frame names the source's horizontal frame and, for heights, its vertical
 	// datum.
@@ -81,8 +87,8 @@ type UpdateOptions struct {
 	// returned normally.
 	ExpectedSnapshot icechunk.SnapshotID
 	// MaxChunks, if set, is the most chunks the update may cover: counted from
-	// the bounds of its sources, which bounds the chunks it writes. A larger
-	// update fails with ErrTooLarge before anything is read or written, as a
+	// the bounds or coverage of its sources, which bounds the chunks it writes.
+	// A larger update fails with ErrTooLarge before anything is read or written, as a
 	// queue's job must fit in one Worker invocation.
 	MaxChunks int
 }
@@ -361,6 +367,17 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 // plan finds the windows the patch's source covers, and returns how many
 // chunks they span.
 func (u *patchRun) plan(ctx context.Context) (int, error) {
+	if src, ok := u.src.(interface {
+		CoverageAt(context.Context, space.Level) ([]space.Box, error)
+	}); ok {
+		boxes, err := src.CoverageAt(ctx, u.layer.native)
+		if err != nil {
+			return 0, err
+		}
+		windows, n, err := coverageWindows(ctx, boxes, u.layer.native, u.chunk)
+		u.windows = windows
+		return n, err
+	}
 	var box space.Box
 	var err error
 	if src, ok := u.src.(interface {

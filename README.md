@@ -218,6 +218,19 @@ is stored once, as `sources/<source>/<hash>.lock.json`. Commit metadata holds on
 its hash. Once every zone is done, `Ingest` tags the tip `ingest/<source>/<date>`.
 Rebuild overviews after it, then cut a release tag such as `v2026.12`.
 
+Sources with disjoint coverage can implement
+`CoverageAt(context.Context, space.Level) ([]space.Box, error)`. Return
+conservative WGS 84 footprint boxes for the requested native level, including
+any interpolation support. `Update` and `Ingest` union the intersecting chunk
+positions with zone overlap, pass each full candidate chunk to `Fill` once,
+and skip the chunks between footprints. `Fill` remains responsible for
+marking cells without source data invalid. Overlapping footprints inside a
+chunk produce one fill and one merge per populated cell. Ingest still commits
+all of a zone's candidates in one transaction. The source lock must pin the
+input inventory and coverage policy, so a resumed ingest uses the same data
+and plan. Sources with `BoundsAt` or `Bounds` continue using their rectangular
+windows.
+
 ## What promotion does
 
 Ingest can write to a staging repository, which `Promote` then copies to the target

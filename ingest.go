@@ -37,7 +37,7 @@ type IngestOptions struct {
 	// lock skips the zones it finished.
 	Lock []byte
 	// Zones limits the ingest to some zones. Otherwise it is every zone the
-	// source's bounds reach, each of which the layer has to use.
+	// source's bounds or coverage reach, each of which the layer has to use.
 	Zones []space.Zone
 	// ZoneConcurrency is the zones ingested at once, 1 if zero. Each commits on
 	// its own, so different zones never conflict.
@@ -130,24 +130,30 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 		return nil, err
 	}
 	want := ingestState{Lock: hash, Variable: u.variable, At: p.At}
-	var todo []space.Window
+	// A sparse source may produce many non-overlapping windows in one zone.
+	// Plan and commit them together, as we do for a rectangular source.
+	byZone := map[space.Zone][]space.Window{}
 	for _, w := range u.windows {
-		if opts.Zones != nil && !slices.Contains(opts.Zones, w.Zone) {
+		byZone[w.Zone] = append(byZone[w.Zone], w)
+	}
+	var todo []ingestZonePlan
+	for _, zone := range space.Zones() {
+		windows := byZone[zone]
+		if len(windows) == 0 || (opts.Zones != nil && !slices.Contains(opts.Zones, zone)) {
 			continue
 		}
-		if !l.hasZone(w.Zone) {
-			return nil, fmt.Errorf("%w: the source reaches %s, which %q doesn't use (or limit IngestOptions.Zones)", ErrZone, w.Zone, l.Name)
+		if !l.hasZone(zone) {
+			return nil, fmt.Errorf("%w: the source reaches %s, which %q doesn't use (or limit IngestOptions.Zones)", ErrZone, zone, l.Name)
 		}
-		if st, err := zoneState(s, l.Name, w.Zone, opts.Source); err != nil {
+		if st, err := zoneState(s, l.Name, zone, opts.Source); err != nil {
 			return nil, err
 		} else if st.same(want) {
-			res.Skipped = append(res.Skipped, w.Zone)
+			res.Skipped = append(res.Skipped, zone)
 			continue
 		}
-		todo = append(todo, w)
+		todo = append(todo, ingestZonePlan{zone: zone, level: l.native, chunk: u.chunk, windows: windows})
 	}
 	slices.Sort(res.Skipped)
-	slices.SortFunc(todo, func(a, b space.Window) int { return int(a.Zone) - int(b.Zone) })
 
 	// The lock first, so every state names a lock that exists.
 	if err := db.putLock(ctx, LockKey(opts.Source, hash), opts.Lock); err != nil {
@@ -200,39 +206,69 @@ func (db *DB) putLock(ctx context.Context, key string, lock []byte) error {
 	return err
 }
 
+// ingestZonePlan retains the layout at planning time, and every candidate
+// window for one zone. Reopening a branch at retry time must still see that
+// layout so a plan made for an old array cannot be applied to a new one.
+type ingestZonePlan struct {
+	zone    space.Zone
+	level   space.Level
+	chunk   uint64
+	windows []space.Window
+}
+
+func (p ingestZonePlan) check(l *layerInfo) error {
+	if !l.hasZone(p.zone) {
+		return fmt.Errorf("%w: %s in %q", ErrZone, p.zone, l.Name)
+	}
+	if p.level != l.native || p.chunk != l.SpatialChunk {
+		return fmt.Errorf("utmdb: layer %q layout changed after ingest planning", l.Name)
+	}
+	if len(p.windows) == 0 {
+		return fmt.Errorf("utmdb: empty ingest plan for zone %s", p.zone)
+	}
+	rows, cols := (space.Layout{Zone: p.zone, Level: p.level}).Shape()
+	for _, w := range p.windows {
+		if w.Zone != p.zone || w.Level != p.level || w.Rows == 0 || w.Cols == 0 ||
+			w.Row >= rows || w.Col >= cols || w.Rows > rows-w.Row || w.Cols > cols-w.Col {
+			return fmt.Errorf("utmdb: invalid ingest window %+v for zone %s, level %s", w, p.zone, p.level)
+		}
+	}
+	return nil
+}
+
 // ingestZones ingests zones a few at a time. The first failure stops the
 // rest, and zones already committed stay committed.
-func (db *DB) ingestZones(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, todo []space.Window, res *IngestResult) error {
+func (db *DB) ingestZones(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, todo []ingestZonePlan, res *IngestResult) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var mu sync.Mutex
-	zones := make(chan space.Window)
+	zones := make(chan ingestZonePlan)
 	var wg sync.WaitGroup
 	for range max(opts.ZoneConcurrency, 1) {
 		wg.Go(func() {
-			for w := range zones {
+			for plan := range zones {
 				if ctx.Err() != nil {
 					continue
 				}
-				id, chunks, skipped, err := db.ingestZone(ctx, p, opts, want, w)
+				id, chunks, skipped, err := db.ingestZone(ctx, p, opts, want, plan)
 				if err != nil {
-					cancel(fmt.Errorf("utmdb: ingest of %s, zone %s: %w", opts.Source, w.Zone, err))
+					cancel(fmt.Errorf("utmdb: ingest of %s, zone %s: %w", opts.Source, plan.zone, err))
 					continue
 				}
 				mu.Lock()
 				if skipped {
-					res.Skipped = append(res.Skipped, w.Zone)
+					res.Skipped = append(res.Skipped, plan.zone)
 				} else {
-					res.Snapshots[w.Zone], res.Chunks[w.Zone] = id, chunks
+					res.Snapshots[plan.zone], res.Chunks[plan.zone] = id, chunks
 				}
 				mu.Unlock()
 			}
 		})
 	}
 send:
-	for _, w := range todo {
+	for _, plan := range todo {
 		select {
-		case zones <- w:
+		case zones <- plan:
 		case <-ctx.Done():
 			break send
 		}
@@ -243,11 +279,11 @@ send:
 	return context.Cause(ctx)
 }
 
-// ingestZone writes one zone's window and its state in one commit, re-running
+// ingestZone writes one zone's windows and its state in one commit, re-running
 // from the new tip after a conflict. It skips a zone another run finished.
-func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, w space.Window) (icechunk.SnapshotID, int, bool, error) {
+func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, plan ingestZonePlan) (icechunk.SnapshotID, int, bool, error) {
 	for attempt := 1; ; attempt++ {
-		id, chunks, skipped, err := db.ingestZoneOnce(ctx, p, opts, want, w)
+		id, chunks, skipped, err := db.ingestZoneOnce(ctx, p, opts, want, plan)
 		if err == nil || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
 			return id, chunks, skipped, err
 		}
@@ -257,7 +293,7 @@ func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want
 	}
 }
 
-func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, w space.Window) (icechunk.SnapshotID, int, bool, error) {
+func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, plan ingestZonePlan) (icechunk.SnapshotID, int, bool, error) {
 	s, err := db.repo.WritableSession(ctx, db.Branch)
 	if err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
@@ -266,7 +302,10 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 	if err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}
-	if st, err := zoneState(s, l.Name, w.Zone, opts.Source); err != nil {
+	if err := plan.check(l); err != nil {
+		return icechunk.SnapshotID{}, 0, false, err
+	}
+	if st, err := zoneState(s, l.Name, plan.zone, opts.Source); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	} else if st.same(want) {
 		return icechunk.SnapshotID{}, 0, true, nil
@@ -276,14 +315,14 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 	if err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}
-	u.windows = []space.Window{w}
+	u.windows = plan.windows
 	if err := u.run(ctx, opts.Concurrency); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}
-	chunks := r.Chunks[w.Zone]
+	chunks := r.Chunks[plan.zone]
 	st := want
 	st.Chunks = chunks
-	if err := setZoneState(ctx, s, l.Name, w.Zone, opts.Source, st); err != nil {
+	if err := setZoneState(ctx, s, l.Name, plan.zone, opts.Source, st); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}
 	md := map[string]any{ingestKey: opts.Source, lockKey: want.Lock}
@@ -298,7 +337,7 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 	} else if len(raw) > maxMetadata {
 		return icechunk.SnapshotID{}, 0, false, fmt.Errorf("%w: %d bytes, over %d", ErrMetadata, len(raw), maxMetadata)
 	}
-	msg := fmt.Sprintf("ingest %s into %s, zone %s: %d chunks", opts.Source, l.Name, w.Zone, chunks)
+	msg := fmt.Sprintf("ingest %s into %s, zone %s: %d chunks", opts.Source, l.Name, plan.zone, chunks)
 	id, err := s.Commit(ctx, msg, &icechunk.CommitOptions{Rebase: true, Metadata: md})
 	return id, chunks, false, err
 }
@@ -362,14 +401,14 @@ func setZoneState(ctx context.Context, s *icechunk.Session, layer string, z spac
 
 // checkTag checks that an existing tag marks this ingest done: every zone it
 // covers names the lock there.
-func (db *DB) checkTag(ctx context.Context, tag string, id icechunk.SnapshotID, layer, source string, want ingestState, todo []space.Window, skipped []space.Zone) error {
+func (db *DB) checkTag(ctx context.Context, tag string, id icechunk.SnapshotID, layer, source string, want ingestState, todo []ingestZonePlan, skipped []space.Zone) error {
 	s, err := db.repo.ReadonlySession(ctx, icechunk.AtSnapshot(id))
 	if err != nil {
 		return err
 	}
 	zones := slices.Clone(skipped)
-	for _, w := range todo {
-		zones = append(zones, w.Zone)
+	for _, plan := range todo {
+		zones = append(zones, plan.zone)
 	}
 	for _, z := range zones {
 		st, err := zoneState(s, layer, z, source)
