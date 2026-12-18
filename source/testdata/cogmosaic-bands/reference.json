@@ -1,0 +1,71 @@
+{
+  "gdal": "GDAL 3.13.3 \"Iowa City\", released 2026/08/13",
+  "targets": [
+    {
+      "level": "25m",
+      "oracle": "PROJ row lattice",
+      "reference": "zone-34-25m.bin",
+      "sha256": "1c163c226d8dc0fbceb28f1a52d308e8ace17880440700aaaddc6d8cece97da6",
+      "size": 64,
+      "valid": 3234,
+      "x0": 613650,
+      "y1": 7769475,
+      "zone": 34
+    },
+    {
+      "level": "2m",
+      "oracle": "GDAL fine common-row reference",
+      "reference": "zone-34-2m.bin",
+      "sha256": "f31c93dfd95ca627f9af0bb0a432d3b7fd408d20419510db4960f42283c684ae",
+      "size": 80,
+      "valid": 6400,
+      "x0": 614392,
+      "y1": 7768770,
+      "zone": 34
+    },
+    {
+      "level": "25m",
+      "oracle": "PROJ row lattice",
+      "reference": "zone-35-25m.bin",
+      "sha256": "28333b1253b7adf719652415a61f88d10226f550e9b0de9861770a3db3a1b93f",
+      "size": 64,
+      "valid": 3298,
+      "x0": 384725,
+      "y1": 7769475,
+      "zone": 35
+    },
+    {
+      "level": "2m",
+      "oracle": "GDAL fine common-row reference",
+      "reference": "zone-35-2m.bin",
+      "sha256": "b701735f3d8d402c59561244314916a6322182d3e7ec8bbf629212e6bd920974",
+      "size": 80,
+      "valid": 6400,
+      "x0": 385446,
+      "y1": 7768770,
+      "zone": 35
+    }
+  ],
+  "tiles": [
+    {
+      "key": "north-east.tif",
+      "sha256": "321b85a004c6ecddf2e33c6d89d84d0f2441d1e1bb17d6a57b93241090197510",
+      "size": 2276
+    },
+    {
+      "key": "north-west.tif",
+      "sha256": "a4c25fd7d488d2d7f74678dc5fc2625cad5ba7592c652c0458a09a619b85d2db",
+      "size": 1747
+    },
+    {
+      "key": "south-east.tif",
+      "sha256": "6eddd3f5923fd422ba22ef56590c83ca4ec24a98833dda3379e7e53e6f582653",
+      "size": 2218
+    },
+    {
+      "key": "south-west.tif",
+      "sha256": "3ab182e1904a527e953924af7b80149822d8e1359a582fd1be37736a25644513",
+      "size": 1885
+    }
+  ]
+}
