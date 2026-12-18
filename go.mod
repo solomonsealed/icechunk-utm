@@ -5,7 +5,7 @@ go 1.26
 require (
 	github.com/solomonsealed/copc-go v0.1.0
 	github.com/solomonsealed/geotiff-go v0.1.0
-	github.com/solomonsealed/geozarr-go v0.0.0-20261217164859-613c0a23c84a
+	github.com/solomonsealed/geozarr-go v0.1.0
 	github.com/solomonsealed/icechunk-go v0.3.0
 	github.com/solomonsealed/raster-go v0.0.0-20261218024801-f74a666761e4
 	github.com/solomonsealed/zarr-go v0.3.0
