@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"testing"
 
 	geozarr "github.com/solomonsealed/geozarr-go"
@@ -58,8 +59,13 @@ const (
 // on the grid's frame, and ellipsoidal heights in the grid's frame.
 func geoids(t *testing.T) []source.Geoid {
 	t.Helper()
+	return geoidsFrom(t, "testdata/grids")
+}
+
+func geoidsFrom(t *testing.T, dir string) []source.Geoid {
+	t.Helper()
 	grid := func(name string) *geozarr.VerticalShift {
-		f, err := os.Open("testdata/grids/" + name)
+		f, err := os.Open(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
