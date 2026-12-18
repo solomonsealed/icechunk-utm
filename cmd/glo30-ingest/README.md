@@ -294,7 +294,7 @@ current logical repository bytes and reserved file count, and the local
 source's verification and range-read counters. Final result JSON on stdout
 contains the native and final snapshot/tag IDs. A stopped run can be
 resumed with the same plan and command, including after SIGINT or SIGTERM.
-On Unix, the persistent `.glo30-full.lock` file is held with an exclusive
+On Linux, macOS and systems with flock support, the persistent `.glo30-full.lock` file is held with an exclusive
 advisory lock that the operating system releases when the process exits,
 including after a kill. Keep the lock file in place. On other platforms the
 existing exclusive directory-lock procedure applies. If interruption leaves
