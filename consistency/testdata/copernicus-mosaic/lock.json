@@ -1,0 +1,19 @@
+{
+  "chunk_cells": 250,
+  "kernel": "bilinear",
+  "native": "25m",
+  "tiles": [
+    {
+      "key": "east.tif",
+      "sha256": "489d4c8e1ef1ed29daeae547e6fe0211aa0b806cd08de17fd547a6805315fbb3",
+      "size": 4706
+    },
+    {
+      "key": "west.tif",
+      "sha256": "e87d5bd6859acfd30acb9e3d6d68919149848aa9816405e5ef2bb23e1451f50b",
+      "size": 4305
+    }
+  ],
+  "version": "local-cog-mosaic-v1",
+  "vertical": "EGM2008"
+}

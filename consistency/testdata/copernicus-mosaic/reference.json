@@ -1,0 +1,28 @@
+{
+  "conflict_tile": {
+    "key": "east-conflict.tif",
+    "sha256": "9aadffe65711ebaecc4de9e7fc2b2e40413fa31a99b566a7b4634145b5f925f6",
+    "size": 4695
+  },
+  "gdal": "GDAL 3.13.3 \"Iowa City\", released 2026/08/13",
+  "targets": [
+    {
+      "file": "zone-34.bin",
+      "sha256": "ce9bfe27bb85942c3f7f6e5d2179381c2835f6207e55ae1187088b388d264ce5",
+      "size": 80,
+      "valid": 5331,
+      "x0": 610725,
+      "y1": 7825375,
+      "zone": 34
+    },
+    {
+      "file": "zone-35.bin",
+      "sha256": "67de02efa8709c4e3cc837532de8f82ea30b6c008976b44633b7c012951c38e7",
+      "size": 80,
+      "valid": 5265,
+      "x0": 387250,
+      "y1": 7825375,
+      "zone": 35
+    }
+  ]
+}

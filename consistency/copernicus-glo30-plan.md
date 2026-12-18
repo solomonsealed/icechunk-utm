@@ -249,11 +249,12 @@ A driver still needs the following behavior.
   and bounded retries. Preserve the existing lock-based resume semantics and
   verify native and overview readbacks at an immutable tag.
 
-The next offline implementation is a small multi-tile mosaic source, with
-adjacent COG fixtures and reference samples at seams, mask boundaries and a
-latitude spacing transition. Exercise two zones, interruption, re-open and
-resume, idempotence, missing and changed source failures, and exact validity
-and height comparisons. That test can establish the sampling and sparse
-planning contract before broader representative measurements or any global
-run. The capacity estimates above use nominal metadata geometry and are
-independent of that driver and its actual occupied chunk set.
+The [locked local multi-tile rehearsal](copernicus-mosaic.md) now exercises
+adjacent COGs sharing an aligned lattice, exact GDAL validity and height
+comparisons at their seam in two zones, interruption, reopen and resume,
+idempotence, and missing and changed source refusal. It establishes the
+aligned sampling and zone transaction contract. Mixed-resolution
+latitude-band transitions, remote identity-checked range reads and global
+sparse planning remain to be implemented and measured. The capacity
+estimates above use nominal metadata geometry, independent of the actual
+occupied chunk set of the future global driver.
