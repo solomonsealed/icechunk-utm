@@ -307,6 +307,82 @@ func TestIngestResumes(t *testing.T) {
 	}
 }
 
+// An ingest split across calls by Zones: each call commits only the zones it
+// hasn't done, and the source is tagged by the call that finishes the last
+// zone it reaches, not by the first. A call after that finds the tag.
+func TestIngestByZoneSubsets(t *testing.T) {
+	db := newIngestDB(t, storage.NewMemory(nil))
+	lock := []byte(`{"files":[]}`)
+	hash := hashOf(lock)
+	const tag = "ingest/test/2026-12-18"
+	ingest := func(zones ...space.Zone) (*IngestResult, *tracked) {
+		t.Helper()
+		src := newTracked(always)
+		res, err := db.Ingest(ctx, Patch{Layer: "surface", Source: src}, &IngestOptions{Source: "test", Lock: lock, Zones: zones, Tag: tag})
+		if err != nil {
+			t.Fatalf("Ingest(Zones=%v): %v", zones, err)
+		}
+		return res, src
+	}
+	before := commits(t, db)
+
+	res, src := ingest(32)
+	if !slices.Equal(slices.Sorted(maps.Keys(res.Snapshots)), []space.Zone{32}) || len(res.Skipped) != 0 ||
+		res.Tag != "" || res.Tagged != (icechunk.SnapshotID{}) || !slices.Equal(res.Remaining, []space.Zone{33, space.UPSNorth}) {
+		t.Fatalf("Zones=[32]: %+v", res)
+	}
+	if src.fills[33] != 0 || src.fills[space.UPSNorth] != 0 {
+		t.Errorf("Zones=[32] filled %v", src.fills)
+	}
+	if tags, err := db.repo.ListTags(ctx); err != nil || len(tags) != 0 {
+		t.Fatalf("tags after Zones=[32]: %v, %v", tags, err)
+	}
+
+	// Zone 32 again, with 33: 32 is skipped, not filled or committed again.
+	res, src = ingest(32, 33)
+	if !slices.Equal(slices.Sorted(maps.Keys(res.Snapshots)), []space.Zone{33}) || !slices.Equal(res.Skipped, []space.Zone{32}) ||
+		res.Tag != "" || !slices.Equal(res.Remaining, []space.Zone{space.UPSNorth}) {
+		t.Fatalf("Zones=[32 33]: %+v", res)
+	}
+	if src.fills[32] != 0 || src.fills[33] == 0 {
+		t.Errorf("Zones=[32 33] filled %v", src.fills)
+	}
+	if got := commits(t, db); got != before+2 {
+		t.Fatalf("%d commits after two zones", got-before)
+	}
+
+	res, _ = ingest(space.UPSNorth)
+	tip, err := db.repo.LookupBranch(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(slices.Sorted(maps.Keys(res.Snapshots)), []space.Zone{space.UPSNorth}) || len(res.Skipped) != 0 ||
+		res.Tag != tag || res.Tagged != tip || res.Remaining != nil {
+		t.Fatalf("Zones=[upsn]: %+v, tip %v", res, tip)
+	}
+	if tagged, err := db.repo.LookupTag(ctx, tag); err != nil || tagged != tip {
+		t.Errorf("tag at %v (%v), want the tip %v", tagged, err, tip)
+	}
+	if got := commits(t, db); got != before+3 {
+		t.Errorf("%d commits for three zones", got-before)
+	}
+	for _, z := range ingestZones {
+		if st := stateOf(t, db, icechunk.AtTag(tag), z, "test"); st.Lock != hash || st.Chunks == 0 {
+			t.Errorf("zone %s's state at the tag: %+v", z, st)
+		}
+	}
+	sameCells(t, db, reference(t, always))
+
+	// A later call for one zone writes nothing and finds the tag.
+	res, src = ingest(33)
+	if len(res.Snapshots) != 0 || !slices.Equal(res.Skipped, []space.Zone{33}) || res.Tag != tag || res.Tagged != tip || len(src.fills) != 0 {
+		t.Errorf("Zones=[33] after the tag: %+v, fills %v", res, src.fills)
+	}
+	if got := commits(t, db); got != before+3 {
+		t.Errorf("the call after the tag committed %d", got-before-3)
+	}
+}
+
 // Zones go a few at once, each its own commit.
 func TestIngestZonesAtOnce(t *testing.T) {
 	db := newIngestDB(t, storage.NewMemory(nil))

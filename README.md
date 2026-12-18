@@ -219,6 +219,11 @@ is stored once, as `sources/<source>/<hash>.lock.json`. Commit metadata holds on
 its hash. Once every zone is done, `Ingest` tags the tip `ingest/<source>/<date>`.
 Rebuild overviews after it, then cut a release tag such as `v2026.12`.
 
+`IngestOptions.Zones` splits an ingest across calls. Each call commits the zones
+it is given and skips those already done. The call that finishes the last zone of
+the layer that the source reaches cuts the tag. Until then
+`IngestResult.Remaining` lists the zones left.
+
 Sources with disjoint coverage can implement
 `CoverageAt(context.Context, space.Level) ([]space.Box, error)`. Return
 conservative WGS 84 footprint boxes for the requested native level, including
