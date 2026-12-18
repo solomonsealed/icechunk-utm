@@ -16,7 +16,7 @@ From a clean checkout, run the shared offline check.
 
 It checks formatting, module tidiness and vet, runs Go tests under the race
 detector, and builds for `js/wasm` and `wasip1`, all with `GOWORK=off`. The suite
-replays answers recorded from PROJ, `gdalwarp` and `gdaladdo`, so it needs no
+replays answers recorded from PROJ and `gdalwarp`, so it needs no
 Python, GDAL or network. Each live check skips unless its variable is set.
 [Running](consistency/README.md#running) has their commands and how to re-record.
 Explain any recording change in the PR.

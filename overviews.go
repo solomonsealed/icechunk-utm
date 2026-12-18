@@ -9,8 +9,8 @@ import (
 
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/icezarr"
-	"github.com/solomonsealed/icechunk-utm/overview"
 	"github.com/solomonsealed/icechunk-utm/space"
+	"github.com/solomonsealed/raster-go/overview"
 	zarr "github.com/solomonsealed/zarr-go"
 )
 

@@ -102,13 +102,15 @@ command's flags.
 | `utmdb` (root) | `Create`, `Open`, `CreateLayer`, `Update`, `Ingest`, `RebuildOverviews`, `Reader`, `Read`, `ReadWindow`, `Mosaic` |
 | `space` | The grid as maths: zones, ladder, layouts, windows, `Cover`, `Fit`, overlap, cell area, convergence, meshes |
 | `warp` | Sampling a raster onto a grid: nearest, bilinear, mode, supersampled where the raster is finer |
-| `overview` | Coarse cells from blocks of fine ones: mean, mode, sum |
 | `source` | `Func`, `Array`, and `Raster`, for any geozarr-go `Dataset`, and the datum shifts that bring a source into the grid's frame |
 | [`source/copcsrc`](source/copcsrc) | Grid a COPC point cloud directly onto each zone's lattice, with datum shifts and per-cell statistics |
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
 | `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
+
+Overview reductions (`Mean`, `Mode`, and `Sum`) come from
+[raster-go/overview](https://github.com/solomonsealed/raster-go/tree/main/overview).
 
 ### Point-cloud updates
 
@@ -377,8 +379,8 @@ Other things to know:
 See [Contributing](CONTRIBUTING.md) for the checks and PR workflow.
 
 `./scripts/check` runs CI's offline checks from any working directory: gofmt,
-`go mod tidy -diff`, vet, the race suite with the replay of PROJ's, gdalwarp's and
-gdaladdo's recorded answers, and the `js/wasm` and `wasip1` builds. It sets
+`go mod tidy -diff`, vet, the race suite with the replay of PROJ's and
+gdalwarp's recorded answers, and the `js/wasm` and `wasip1` builds. It sets
 `GOWORK=off`, so it tests the versions `go.mod` requires rather than a local
 workspace's, and it changes no files. The live checks against Python, CTrees and
 GDAL are in [consistency](consistency/README.md#running).
