@@ -70,7 +70,8 @@ type Layer struct {
 	// SpatialChunk is the chunk side in cells: 1000 (if zero), 500 or 250.
 	SpatialChunk uint64
 	// Zones limits a sparse layer to some zones. A source with cells in any
-	// other zone fails, so a patch by a zone edge must list both.
+	// other zone fails, so a patch by a zone edge must list both. Nil means
+	// every zone, and an empty list is refused.
 	Zones []space.Zone
 	// Compressors replace the default, Blosc with zstd and byte shuffle.
 	Compressors []zarr.CodecSpec
@@ -170,6 +171,9 @@ func loadLayer(s *icechunk.Session, name string) (*layerInfo, error) {
 	}
 	l.zones = space.Zones()
 	if l.Zones != nil {
+		if len(l.Zones) == 0 {
+			return nil, fmt.Errorf("utmdb: layer %q lists no zones", name)
+		}
 		l.zones = nil
 		for _, id := range l.Zones {
 			z, err := space.ParseZone(id)
@@ -193,6 +197,9 @@ func (l *Layer) validate() error {
 	case 0, space.ChunkCells, 500, 250:
 	default:
 		return fmt.Errorf("%w: spatial chunk %d: want 1000, 500 or 250", ErrInvalidLayer, l.SpatialChunk)
+	}
+	if l.Zones != nil && len(l.Zones) == 0 {
+		return fmt.Errorf("%w: %q lists no zones: a nil list means every zone", ErrInvalidLayer, l.Name)
 	}
 	for _, d := range l.Dims {
 		if d.Name == "" || d.Name == "y" || d.Name == "x" || d.Size == 0 || d.Chunk > d.Size {
