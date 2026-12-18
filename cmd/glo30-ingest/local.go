@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/storage"
 	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/source/glo30"
 	"github.com/solomonsealed/icechunk-utm/space"
 	zarr "github.com/solomonsealed/zarr-go"
 )
@@ -101,7 +103,11 @@ func (b *localBudget) Delete(ctx context.Context, key string) error {
 // this approved plan. The exclusive directory lock covers the entire run;
 // a second executor cannot race the file budget or snapshot checks.
 func claimLocal(path string, lock []byte, caps limits) (*localBudget, func() error, error) {
-	if int64(len(lock)) > caps.OutputBytes || caps.Objects < 3 {
+	return claimRepository(path, lock, caps, false)
+}
+
+func claimRepository(path string, lock []byte, caps limits, full bool) (*localBudget, func() error, error) {
+	if int64(len(lock)) > caps.OutputBytes || caps.Objects < 3 || full && caps.Objects < 4 {
 		return nil, nil, fmt.Errorf("repository cap cannot hold the plan and bookkeeping")
 	}
 	if path == "" || strings.Contains(path, "://") {
@@ -140,11 +146,15 @@ func claimLocal(path string, lock []byte, caps limits) (*localBudget, func() err
 			return nil, nil, fmt.Errorf("existing repository has a different ingest plan")
 		}
 	}
-	active := filepath.Join(path, ".glo30-active")
-	if err := os.Mkdir(active, 0700); err != nil {
-		return nil, nil, fmt.Errorf("cannot claim ingest directory (active or interrupted executor): %w", err)
+	var release func() error
+	if full {
+		release, err = lockFullRun(path)
+	} else {
+		release, err = lockDirectory(path)
 	}
-	release := func() error { return os.Remove(active) }
+	if err != nil {
+		return nil, nil, err
+	}
 	b, err := openBudget(path, caps)
 	if err != nil {
 		return nil, nil, errors.Join(err, release())
@@ -152,26 +162,56 @@ func claimLocal(path string, lock []byte, caps limits) (*localBudget, func() err
 	return b, release, nil
 }
 
+func lockDirectory(path string) (func() error, error) {
+	active := filepath.Join(path, ".glo30-active")
+	if err := os.Mkdir(active, 0700); err != nil {
+		return nil, fmt.Errorf("cannot claim ingest directory (active or interrupted executor): %w", err)
+	}
+	return func() error { return os.Remove(active) }, nil
+}
+
+func (b *localBudget) usage() (int64, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bytes, len(b.sizes)
+}
+
+func (b *localBudget) onlyBookkeeping() bool {
+	for key := range b.sizes {
+		if key != planFile && key != ".icechunk-go.lock" && key != fullLockFile {
+			return false
+		}
+	}
+	return true
+}
+
 func ingestTag(hash string) string   { return "ingest/" + sourceName + "/" + hash }
 func overviewTag(hash string) string { return "overview/" + sourceName + "/" + hash }
 
 // history tracks exactly what this single-plan repository has committed.
 // The layer's initial commit is followed by one native commit per zone and
-// at most one overview commit. Reject unrelated branch activity before any
-// resume writes. A completed all-nodata ingest may need no overview commit.
+// either the sample pyramid commit or the full plan's per-zone checkpoints.
+// Reject unrelated branch activity before any resume writes. A completed
+// all-nodata sample ingest may need no overview commit.
 type history struct {
-	layer      bool
-	completed  int
-	native     icechunk.SnapshotID
-	final      icechunk.SnapshotID
-	nativeTag  bool
-	finalTag   bool
-	overviewed bool
+	layer         bool
+	completed     map[space.Zone]int
+	overviewZones map[space.Zone]bool
+	layerID       icechunk.SnapshotID
+	native        icechunk.SnapshotID
+	final         icechunk.SnapshotID
+	nativeTag     bool
+	finalTag      bool
+	overviewed    bool
 }
 
 func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string) (history, error) {
 	r := db.Repository()
-	var h history
+	h := history{completed: map[space.Zone]int{}, overviewZones: map[space.Zone]bool{}}
+	maxCommits := len(p.Zones) + 4
+	if p.Full != nil {
+		maxCommits += len(p.Zones)
+	}
 	branches, err := r.ListBranches(ctx)
 	if err != nil || !slices.Equal(branches, []string{"main"}) {
 		return h, fmt.Errorf("repository must have only the main branch: %v (%v)", branches, err)
@@ -182,7 +222,7 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 			return h, err
 		}
 		log = append(log, si)
-		if len(log) > len(p.Zones)+4 {
+		if len(log) > maxCommits {
 			return h, fmt.Errorf("repository has commits outside the locked ingest")
 		}
 	}
@@ -195,22 +235,47 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 			return h, fmt.Errorf("repository has an unexpected layer creation commit")
 		}
 		h.layer = true
+		h.layerID = log[2].ID
 		h.native = log[2].ID
 		for _, si := range log[3:] {
-			if h.completed < len(p.Zones) {
-				zone := p.Zones[h.completed]
-				prefix := fmt.Sprintf("ingest %s into %s, zone %s:", sourceName, layerName, zone)
-				if si.Metadata["utm:ingest"] != sourceName || si.Metadata["utm:lock"] != hash || !strings.HasPrefix(si.Message, prefix) {
-					return h, fmt.Errorf("unexpected commit %s while resuming zone %s", si.ID, zone)
+			if len(h.completed) < len(p.Zones) {
+				// Maintain the established compact native commit metadata.
+				// The canonical message identifies the zone and chunk count;
+				// the layer state independently verifies both and the lock.
+				zone, chunks, err := zoneChunkMessage(si.Message, fmt.Sprintf("ingest %s into %s, zone ", sourceName, layerName))
+				_, duplicate := h.completed[zone]
+				if err != nil || !slices.Contains(p.Zones, zone) || duplicate ||
+					(p.Full == nil && zone != p.Zones[len(h.completed)]) ||
+					si.Metadata["utm:ingest"] != sourceName || si.Metadata["utm:lock"] != hash {
+					return h, fmt.Errorf("unexpected or duplicate native zone commit %s", si.ID)
 				}
 				h.native = si.ID
-				h.completed++
+				h.completed[zone] = chunks
 				continue
 			}
 			if h.overviewed || si.Metadata["utm:overviews_of"] != layerName || si.Metadata["utm:overviews_base"] != h.native.String() {
 				return h, fmt.Errorf("unexpected commit %s after the native ingest", si.ID)
 			}
-			h.overviewed = true
+			if p.Full == nil {
+				h.overviewed = true
+				continue
+			}
+			if si.Metadata["utm:overviews_since"] != h.layerID.String() {
+				return h, fmt.Errorf("overview checkpoint %s has a different layer baseline", si.ID)
+			}
+			if si.Metadata["utm:overviews_complete"] == hash {
+				if len(h.overviewZones) != len(p.Zones) || si.Metadata["utm:overviews_zone"] != nil || si.Message != "complete overviews of "+layerName {
+					return h, fmt.Errorf("overview completion precedes zone checkpoints")
+				}
+				h.overviewed = true
+				continue
+			}
+			name, _ := si.Metadata["utm:overviews_zone"].(string)
+			zone, _, err := zoneChunkMessage(si.Message, "overviews of "+layerName+", zone ")
+			if err != nil || zone.String() != name || !slices.Contains(p.Zones, zone) || h.overviewZones[zone] || si.Metadata["utm:overviews_complete"] != nil {
+				return h, fmt.Errorf("unexpected or duplicate overview zone in %s", si.ID)
+			}
+			h.overviewZones[zone] = true
 		}
 	}
 	h.final = log[len(log)-1].ID
@@ -225,12 +290,12 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 		}
 		switch tag {
 		case ingestTag(hash):
-			h.nativeTag = h.completed == len(p.Zones) && id == h.native
+			h.nativeTag = len(h.completed) == len(p.Zones) && id == h.native
 			if !h.nativeTag {
 				return h, fmt.Errorf("native tag does not mark the locked ingest")
 			}
 		case overviewTag(hash):
-			h.finalTag = h.completed == len(p.Zones) && id == h.final
+			h.finalTag = len(h.completed) == len(p.Zones) && id == h.final && (p.Full == nil || h.overviewed)
 			if !h.finalTag {
 				return h, fmt.Errorf("overview tag does not mark the locked ingest")
 			}
@@ -238,7 +303,7 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 			return h, fmt.Errorf("unexpected tag %q in local ingest repository", tag)
 		}
 	}
-	if (h.finalTag || h.overviewed) && !h.nativeTag {
+	if (h.finalTag || h.overviewed || len(h.overviewZones) != 0) && !h.nativeTag {
 		return h, fmt.Errorf("overview exists without the native ingest tag")
 	}
 	if h.layer {
@@ -249,10 +314,26 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 	return h, nil
 }
 
+// Both ingest and overview transactions use the canonical "<prefix><zone>:
+// <count> chunks" format. A zone ID or count with a different spelling is
+// rejected so checkpoint recognition agrees with the actual commit writers.
+func zoneChunkMessage(message, prefix string) (space.Zone, int, error) {
+	rest, ok := strings.CutPrefix(message, prefix)
+	name, count, separated := strings.Cut(rest, ": ")
+	count, suffixed := strings.CutSuffix(count, " chunks")
+	chunks, countErr := strconv.Atoi(count)
+	zone, zoneErr := space.ParseZone(name)
+	if !ok || !separated || !suffixed || countErr != nil || chunks < 0 || strconv.Itoa(chunks) != count ||
+		zoneErr != nil || zone.String() != name {
+		return 0, 0, fmt.Errorf("invalid zone checkpoint message %q", message)
+	}
+	return zone, chunks, nil
+}
+
 // checkLayer verifies the layout and recorded per-zone state before any
 // additional writes. The commit history check also rules out intervening
 // updates by other clients of this dedicated local repository.
-func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, completed int) error {
+func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, completed map[space.Zone]int) error {
 	s, err := db.Repository().ReadonlySession(ctx, icechunk.AtBranch("main"))
 	if err != nil {
 		return err
@@ -261,8 +342,8 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 	if err != nil {
 		return err
 	}
-	zones := make([]string, len(p.Zones))
-	for i, z := range p.Zones {
+	zones := make([]string, len(p.layerZones()))
+	for i, z := range p.layerZones() {
 		zones[i] = z.String()
 	}
 	want := map[string]any{
@@ -278,7 +359,7 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 	if !bytes.Equal(actual, expected) {
 		return fmt.Errorf("existing layer metadata differs from the locked plan")
 	}
-	for i, z := range p.Zones {
+	for _, z := range p.layerZones() {
 		path := fmt.Sprintf("/%s/%s", z, layerName)
 		attrs, err := s.Attributes(path)
 		if err != nil {
@@ -292,12 +373,14 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 			Lock     string   `json:"lock"`
 			Variable string   `json:"variable"`
 			At       []uint64 `json:"at"`
+			Chunks   int      `json:"chunks"`
 		}
 		if err := json.Unmarshal(raw, &states); err != nil {
 			return err
 		}
 		state := states[sourceName]
-		if (i >= completed && len(states) != 0) || (i < completed && (len(states) != 1 || state.Lock != hash || state.Variable != layerName || len(state.At) != 0)) {
+		chunks, done := completed[z]
+		if (!done && len(states) != 0) || (done && (len(states) != 1 || state.Lock != hash || state.Variable != layerName || len(state.At) != 0 || state.Chunks != chunks)) {
 			return fmt.Errorf("zone %s state differs from the locked ingest history", z)
 		}
 		for _, lv := range append([]space.Level{space.M25}, space.M25.Overviews()...) {
@@ -327,7 +410,7 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 
 func lockedLayer(p *ingestPlan, hash string) utmdb.Layer {
 	return utmdb.Layer{Name: layerName, DataType: "float32", Units: "m", Native: space.M25,
-		SpatialChunk: p.chunkCells(), VerticalDatum: "EGM2008", Zones: p.Zones,
+		SpatialChunk: p.chunkCells(), VerticalDatum: "EGM2008", Zones: p.layerZones(),
 		Aggregate: utmdb.Mean, Compressors: []zarr.CodecSpec{zarr.Blosc("zstd", 5, "shuffle")},
 		Provenance: map[string]any{"glo30_plan_sha256": hash}}
 }
@@ -368,6 +451,7 @@ func nativeProgress(res *utmdb.IngestResult) *ingestProgress {
 }
 
 type runResult struct {
+	LocalSource       *glo30.LocalStats `json:"local_source,omitempty"`
 	Remote            *remoteUsage      `json:"remote,omitempty"`
 	PlanSHA256        string            `json:"plan_sha256"`
 	Ingest            *ingestProgress   `json:"ingest,omitempty"`
@@ -380,7 +464,11 @@ type runResult struct {
 	RepositoryObjects int               `json:"repository_objects_reserved"`
 }
 
-func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, src utmdb.Source) (result *runResult, err error) {
+func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, src utmdb.Source) (*runResult, error) {
+	return executePlan(ctx, path, p, lock, src, nil)
+}
+
+func executePlan(ctx context.Context, path string, p *ingestPlan, lock []byte, src utmdb.Source, progress *jobProgress) (result *runResult, err error) {
 	if len(lock) > maxPlan {
 		return nil, fmt.Errorf("approved plan exceeds %d bytes", maxPlan)
 	}
@@ -401,24 +489,25 @@ func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	st, release, err := claimLocal(path, lock, p.Limits)
+	progress.stage("repository_preflight")
+	st, release, err := claimRepository(path, lock, p.Limits, p.Full != nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, release()) }()
+	progress.repository(st)
 	hash := digest(lock)
 	result = &runResult{PlanSHA256: hash}
 	defer func() {
 		if result != nil {
-			result.RepositoryBytes = st.bytes
-			result.RepositoryObjects = len(st.sizes)
+			result.RepositoryBytes, result.RepositoryObjects = st.usage()
 		}
 	}()
 	db, err := utmdb.Open(ctx, st, nil)
 	if errors.Is(err, icechunk.ErrRepositoryNotFound) {
 		// An empty owned directory is safe to initialize. A partial or foreign
 		// repository is left intact for inspection instead of recreated.
-		if len(st.sizes) != 2 {
+		if !st.onlyBookkeeping() {
 			return result, fmt.Errorf("owned directory contains an incomplete or unrecognized repository")
 		}
 		db, err = utmdb.Create(ctx, st, nil)
@@ -437,26 +526,46 @@ func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, 
 			return result, fmt.Errorf("stored source lock differs from the approved plan")
 		}
 	case errors.Is(err, storage.ErrNotFound):
-		if h.completed != 0 {
+		if len(h.completed) != 0 {
 			return result, fmt.Errorf("completed zone has no stored source lock: %w", err)
 		}
 	default:
 		return result, err
 	}
+	progress.resume(h)
 	if !h.layer {
 		if err := db.CreateLayer(ctx, lockedLayer(p, hash)); err != nil {
 			return result, err
 		}
 	}
 	if !h.finalTag {
-		native, err := db.Ingest(ctx, utmdb.Patch{Layer: layerName, Source: src}, &utmdb.IngestOptions{
-			Source: sourceName, Lock: lock, Zones: p.Zones, Tag: ingestTag(hash),
-		})
-		result.Ingest = nativeProgress(native)
-		if err != nil {
-			return result, err
+		if p.Full == nil || !h.nativeTag {
+			progress.stage("native_ingest")
+			opts := &utmdb.IngestOptions{Source: sourceName, Lock: lock, Zones: p.Zones, Tag: ingestTag(hash)}
+			if p.Full != nil {
+				opts.ZoneConcurrency = p.Full.Local.ZoneConcurrency
+				opts.Concurrency = p.Full.Local.ChunkConcurrency
+				if progress != nil {
+					opts.Progress = progress.native
+				}
+			}
+			native, err := db.Ingest(ctx, utmdb.Patch{Layer: layerName, Source: src}, opts)
+			result.Ingest = nativeProgress(native)
+			if err != nil {
+				return result, err
+			}
 		}
-		if !h.overviewed {
+		if p.Full != nil {
+			progress.stage("overview_rebuild")
+			h, err = inspectHistory(ctx, db, p, hash)
+			if err != nil {
+				return result, err
+			}
+			result.Overview, err = rebuildGlobalOverviews(ctx, db, p, hash, h, progress)
+			if err != nil {
+				return result, err
+			}
+		} else if !h.overviewed {
 			overviews, err := db.RebuildOverviews(ctx, layerName, nil)
 			if err != nil {
 				return result, err
@@ -466,6 +575,7 @@ func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, 
 				result.Overview.Snapshot = overviews.Snapshot.String()
 			}
 		}
+
 		tip, err := db.Repository().LookupBranch(ctx, "main")
 		if err != nil {
 			return result, err
@@ -483,5 +593,6 @@ func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, 
 	}
 	result.NativeTag, result.FinalTag = ingestTag(hash), overviewTag(hash)
 	result.NativeSnapshot, result.FinalSnapshot = h.native.String(), h.final.String()
+	progress.stage("complete")
 	return result, nil
 }

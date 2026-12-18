@@ -23,7 +23,7 @@ const (
 	sourceName  = "copernicus-glo30"
 	planFile    = ".glo30-plan.json"
 	maxManifest = 1 << 20
-	maxPlan     = 4 << 20
+	maxPlan     = 64 << 20
 )
 
 // localManifest is the same locked inventory as the aligned COG mosaic
@@ -86,6 +86,7 @@ type ingestPlan struct {
 	ManifestSHA256 string         `json:"manifest_sha256,omitempty"`
 	Manifest       *localManifest `json:"manifest,omitempty"`
 	Catalog        *catalogPlan   `json:"catalog,omitempty"`
+	Full           *fullPlan      `json:"full_catalog,omitempty"`
 	Limits         limits         `json:"limits"`
 	Layer          string         `json:"layer"`
 	DataType       string         `json:"data_type"`
@@ -189,6 +190,9 @@ func buildPlan(ctx context.Context, src utmdb.Source, m localManifest, manifestH
 }
 
 func (p *ingestPlan) chunkCells() uint64 {
+	if p.Full != nil {
+		return p.Full.ChunkCells
+	}
 	if p.Catalog != nil {
 		return p.Catalog.ChunkCells
 	}
@@ -210,8 +214,11 @@ func planCoverage(ctx context.Context, src utmdb.Source, p ingestPlan) (*ingestP
 		return nil, err
 	}
 	levels := space.M25.Overviews()
-	if count <= 0 || count > p.Limits.Chunks/(1+len(levels)) {
-		return nil, fmt.Errorf("candidate work exceeds cap of %d native and overview chunks (native %d, %d overview levels), or has no coverage", p.Limits.Chunks, count, len(levels))
+	if count <= 0 || count > p.Limits.Chunks {
+		return nil, fmt.Errorf("candidate work exceeds cap of %d chunks (native %d), or has no coverage", p.Limits.Chunks, count)
+	}
+	if p.Full == nil && count > p.Limits.Chunks/(1+len(levels)) {
+		return nil, fmt.Errorf("candidate work exceeds cap of %d native and overview chunks (native %d, %d overview levels)", p.Limits.Chunks, count, len(levels))
 	}
 	p.Layer, p.DataType, p.Units, p.Fill, p.Aggregate = layerName, "float32", "m", "NaN", "mean"
 	p.Compressor, p.Frame, p.GridVersion = "blosc/zstd/5/shuffle", src.Frame(), space.GridVersion
@@ -225,15 +232,32 @@ func planCoverage(ctx context.Context, src utmdb.Source, p ingestPlan) (*ingestP
 			p.Zones = append(p.Zones, z)
 		}
 	}
+	if p.Full != nil {
+		counts, overview, err := fullCandidates(ctx, windows, p.chunkCells(), p.Limits.Chunks-count)
+		if err != nil {
+			return nil, err
+		}
+		p.Full.Candidates = counts
+		p.OverviewBound = overview
+	}
 	return &p, nil
+}
+
+func (p *ingestPlan) layerZones() []space.Zone {
+	if p.Full != nil {
+		return space.Zones()
+	}
+	return p.Zones
 }
 
 func replan(ctx context.Context, src utmdb.Source, p *ingestPlan) (*ingestPlan, error) {
 	switch {
-	case p.Version == planVersion && p.Manifest != nil && p.Catalog == nil:
+	case p.Version == planVersion && p.Manifest != nil && p.Catalog == nil && p.Full == nil:
 		return buildPlan(ctx, src, *p.Manifest, p.ManifestSHA256, p.Limits)
-	case p.Version == catalogPlanVersion && p.Catalog != nil && p.Manifest == nil:
+	case p.Version == catalogPlanVersion && p.Catalog != nil && p.Manifest == nil && p.Full == nil:
 		return buildCatalogPlan(ctx, src, *p.Catalog, p.Limits)
+	case p.Version == fullPlanVersion && p.Full != nil && p.Manifest == nil && p.Catalog == nil:
+		return buildFullPlan(ctx, src, *p.Full, p.Limits)
 	default:
 		return nil, fmt.Errorf("unsupported ingest plan source")
 	}

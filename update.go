@@ -275,6 +275,7 @@ type patchRun struct {
 	res      *Result
 	chunk    uint64
 	windows  []space.Window // the source covers, from plan
+	onWindow func()         // successful candidate, for ingest progress only
 
 	mu     sync.Mutex
 	arrays map[space.Zone]*openArray
@@ -433,6 +434,9 @@ func (u *patchRun) run(ctx context.Context, concurrency int) error {
 				if err := u.window(ctx, w, &b); err != nil {
 					return err
 				}
+				if u.onWindow != nil {
+					u.onWindow()
+				}
 			}
 		}
 		return nil
@@ -450,6 +454,8 @@ func (u *patchRun) run(ctx context.Context, concurrency int) error {
 				}
 				if err := u.window(ctx, w, &b); err != nil {
 					cancel(err)
+				} else if u.onWindow != nil {
+					u.onWindow()
 				}
 			}
 		})

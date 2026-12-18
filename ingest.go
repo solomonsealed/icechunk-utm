@@ -44,9 +44,25 @@ type IngestOptions struct {
 	ZoneConcurrency int
 	// Concurrency is the chunks worked on at once in a zone, 1 if zero.
 	Concurrency int
+	// Progress reports successful candidate windows, attempts, skipped zones
+	// and completed zone commits. It may be called concurrently by zone and
+	// chunk workers. A nil callback is free of progress notifications.
+	Progress func(IngestProgress)
 	// Tag is cut at the branch's tip once every zone is done:
 	// ingest/<Source>/<date>, with today's date in UTC, if empty.
 	Tag string
+}
+
+// IngestProgress describes a native ingest's progress. Phase is one of
+// started, candidate, committed, skipped or retry. Candidate notifications
+// count processed candidate windows in the attempt, even when no cells were
+// populated. Only committed notifications name a durable snapshot.
+type IngestProgress struct {
+	Zone     space.Zone
+	Phase    string
+	Attempt  int
+	Snapshot icechunk.SnapshotID
+	Chunks   int
 }
 
 // An IngestResult says what an ingest did.
@@ -154,6 +170,11 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 		todo = append(todo, ingestZonePlan{zone: zone, level: l.native, chunk: u.chunk, windows: windows})
 	}
 	slices.Sort(res.Skipped)
+	if opts.Progress != nil {
+		for _, z := range res.Skipped {
+			opts.Progress(IngestProgress{Zone: z, Phase: "skipped"})
+		}
+	}
 
 	// The lock first, so every state names a lock that exists.
 	if err := db.putLock(ctx, LockKey(opts.Source, hash), opts.Lock); err != nil {
@@ -283,9 +304,25 @@ send:
 // from the new tip after a conflict. It skips a zone another run finished.
 func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, plan ingestZonePlan) (icechunk.SnapshotID, int, bool, error) {
 	for attempt := 1; ; attempt++ {
-		id, chunks, skipped, err := db.ingestZoneOnce(ctx, p, opts, want, plan)
-		if err == nil || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
+		if opts.Progress != nil {
+			opts.Progress(IngestProgress{Zone: plan.zone, Phase: "started", Attempt: attempt})
+		}
+		id, chunks, skipped, err := db.ingestZoneOnce(ctx, p, opts, want, plan, attempt)
+		if err == nil {
+			if opts.Progress != nil {
+				phase := "committed"
+				if skipped {
+					phase = "skipped"
+				}
+				opts.Progress(IngestProgress{Zone: plan.zone, Phase: phase, Attempt: attempt, Snapshot: id, Chunks: chunks})
+			}
+			return id, chunks, skipped, nil
+		}
+		if !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
 			return id, chunks, skipped, err
+		}
+		if opts.Progress != nil {
+			opts.Progress(IngestProgress{Zone: plan.zone, Phase: "retry", Attempt: attempt})
 		}
 		if err := backoff(ctx, attempt); err != nil {
 			return icechunk.SnapshotID{}, 0, false, err
@@ -293,7 +330,7 @@ func (db *DB) ingestZone(ctx context.Context, p Patch, opts *IngestOptions, want
 	}
 }
 
-func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, plan ingestZonePlan) (icechunk.SnapshotID, int, bool, error) {
+func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, want ingestState, plan ingestZonePlan, attempt int) (icechunk.SnapshotID, int, bool, error) {
 	s, err := db.repo.WritableSession(ctx, db.Branch)
 	if err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
@@ -316,6 +353,9 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 		return icechunk.SnapshotID{}, 0, false, err
 	}
 	u.windows = plan.windows
+	if opts.Progress != nil {
+		u.onWindow = func() { opts.Progress(IngestProgress{Zone: plan.zone, Phase: "candidate", Attempt: attempt}) }
+	}
 	if err := u.run(ctx, opts.Concurrency); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}

@@ -28,7 +28,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: glo30-ingest plan|catalog-plan|run [flags]")
+		return fmt.Errorf("usage: glo30-ingest plan|catalog-plan|full-plan|run [flags]")
 	}
 	fs := flag.NewFlagSet("glo30-ingest "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -110,9 +110,51 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			return err
 		}
 		return writePlan(out, p)
+	case "full-plan":
+		catalog := fs.String("catalog", "", "exact original public catalog JSONL")
+		downloads := fs.String("downloads", "", "finalized downloaded-file manifest JSONL")
+		tiles := fs.String("tiles", "", "immutable local directory containing downloaded tiles")
+		repo := fs.String("repo", "", "explicit local output repository directory")
+		var f fullPlan
+		fs.StringVar(&f.CatalogSHA256, "catalog-sha256", "", "SHA-256 of the original catalog")
+		fs.StringVar(&f.DownloadsSHA256, "downloads-sha256", "", "SHA-256 of the finalized download manifest")
+		fs.Uint64Var(&f.ChunkCells, "chunk-cells", 1000, "native chunk side: 250, 500 or 1000")
+		fs.Uint64Var(&f.Local.VerifyBytes, "max-verify-bytes", 0, "maximum local file bytes reserved for SHA-256 verification per attempt")
+		fs.Uint64Var(&f.Local.RangeReads, "max-local-range-reads", 0, "maximum local range reads reserved per attempt")
+		fs.Uint64Var(&f.Local.RangeBytes, "max-local-range-bytes", 0, "maximum local range bytes reserved per attempt")
+		fs.IntVar(&f.Local.OpenFiles, "max-open-files", 0, "maximum simultaneous local file reads")
+		fs.IntVar(&f.Local.Tiles, "max-tiles-per-window", 0, "maximum routed tile identities per sampling subwindow")
+		fs.IntVar(&f.Local.CacheTiles, "cache-tiles", 0, "maximum cached tile metadata entries")
+		fs.IntVar(&f.Local.ZoneConcurrency, "zone-concurrency", 0, "maximum concurrent native zone transactions")
+		fs.IntVar(&f.Local.ChunkConcurrency, "chunk-concurrency", 0, "maximum concurrent candidate chunks per native zone")
+		var caps limits
+		bindLimits(fs, &caps, "maximum combined catalog and download manifest bytes")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *assets != "" || *catalog == "" || *downloads == "" || *tiles == "" || *repo == "" {
+			return fmt.Errorf("full-plan needs -catalog, -catalog-sha256, -downloads, -downloads-sha256, -tiles, -repo and all caps")
+		}
+		if err := caps.validate(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, caps.Timeout)
+		defer cancel()
+		src, actual, err := newFullSource(ctx, *catalog, *downloads, *tiles, *repo, f, caps)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		p, err := buildFullPlan(ctx, src, actual, caps)
+		if err != nil {
+			return err
+		}
+		return writePlan(out, p)
 	case "run":
-		catalog := fs.String("catalog", "", "locked catalog JSONL for a catalog sample plan")
-		path := fs.String("plan", "", "approved plan JSON from glo30-ingest plan or catalog-plan")
+		catalog := fs.String("catalog", "", "locked catalog JSONL for a catalog plan")
+		downloads := fs.String("downloads", "", "finalized downloaded-file manifest for a full plan")
+		tiles := fs.String("tiles", "", "immutable downloaded tiles directory for a full plan")
+		path := fs.String("plan", "", "approved plan JSON from glo30-ingest plan, catalog-plan or full-plan")
 		sha := fs.String("plan-sha256", "", "approved SHA-256 of the exact plan")
 		repo := fs.String("repo", "", "new or matching owned local repository directory")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -136,19 +178,21 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		defer cancel()
 		var res *runResult
 		switch {
-		case p.Version == planVersion && p.Manifest != nil && p.Catalog == nil && *assets != "":
+		case p.Version == planVersion && p.Manifest != nil && p.Catalog == nil && p.Full == nil && *assets != "" && *downloads == "" && *tiles == "":
 			src, openErr := openSource(ctx, *assets, *p.Manifest, p.Limits)
 			if openErr != nil {
 				return openErr
 			}
 			res, err = executeLocal(ctx, *repo, &p, data, src)
-		case p.Version == catalogPlanVersion && p.Catalog != nil && p.Manifest == nil && *catalog != "":
+		case p.Version == catalogPlanVersion && p.Catalog != nil && p.Manifest == nil && p.Full == nil && *catalog != "" && *downloads == "" && *tiles == "":
 			if p.Catalog.Endpoint != glo30.PublicEndpoint {
 				return fmt.Errorf("catalog plan endpoint must be the public GLO-30 object directory")
 			}
 			transport := publicTransport()
 			defer transport.CloseIdleConnections()
 			res, err = runCatalog(ctx, *repo, *catalog, &p, data, transport)
+		case p.Version == fullPlanVersion && p.Full != nil && p.Manifest == nil && p.Catalog == nil && *catalog != "" && *downloads != "" && *tiles != "":
+			res, err = runFull(ctx, *repo, *catalog, *downloads, *tiles, &p, data, stderr)
 		default:
 			return fmt.Errorf("approved plan and supplied input mode disagree")
 		}
@@ -159,7 +203,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		}
 		return err
 	default:
-		return fmt.Errorf("unknown command %q; want plan, catalog-plan or run", args[0])
+		return fmt.Errorf("unknown command %q; want plan, catalog-plan, full-plan or run", args[0])
 	}
 }
 
@@ -177,7 +221,7 @@ func writePlan(out io.Writer, p *ingestPlan) error {
 		return err
 	}
 	data = append(data, '\n')
-	if len(data) > maxPlan || int64(len(data)) > p.Limits.OutputBytes || p.Limits.Objects < 3 {
+	if len(data) > maxPlan || int64(len(data)) > p.Limits.OutputBytes || p.Limits.Objects < 3 || p.Full != nil && p.Limits.Objects < 4 {
 		return fmt.Errorf("repository cap or plan size limit cannot hold the approved plan and bookkeeping")
 	}
 	_, err = out.Write(data)
