@@ -1,0 +1,34 @@
+{
+  "name": "icechunk-utm-copernicus-pilot-reader",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false
+  },
+  "limits": {
+    "cpu_ms": 10000
+  },
+  "rules": [
+    {
+      "type": "Data",
+      "globs": [
+        "**/*.tif",
+        "**/*.bin"
+      ],
+      "fallthrough": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "icechunk-utm-copernicus-pilot"
+    }
+  ],
+  "vars": {
+    "PILOT_PREFIX": "kvalsund/v1/replace-with-run-id/",
+    "PILOT_DEADLINE": "0",
+    "CLEANUP_DEADLINE": "0"
+  }
+}

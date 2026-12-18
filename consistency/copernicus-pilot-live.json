@@ -1,0 +1,340 @@
+{
+  "date_utc": "2026-12-18",
+  "base": "d28ae70663770e2af4ad59c27f492fe6b5b0283c",
+  "go": "1.26.12",
+  "wrangler": "4.152.0",
+  "worker_upload_kib": 12190.91,
+  "worker_gzip_kib": 3289.97,
+  "stages": [
+    {
+      "path": "/ingest",
+      "status": 200,
+      "elapsed_ms": 8486.69648,
+      "body": {
+        "result": {
+          "source_bytes": 22823,
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "chunks": 2,
+          "init_ms": 3592,
+          "interrupt_ms": 580,
+          "resume_ms": 3062.999808,
+          "repeat_ms": 410.000128,
+          "resume_ops": {
+            "gets": 12,
+            "puts": 9,
+            "read_bytes": 12981,
+            "written_bytes": 42369
+          }
+        },
+        "cold_runtime": true,
+        "budget": {
+          "a": 24,
+          "b": 37,
+          "upload": 58543,
+          "download": 30908,
+          "puts": 23,
+          "gets": 33,
+          "heads": 4,
+          "lists": 1,
+          "deletes": 0
+        },
+        "inventory": {
+          "objects": 19,
+          "bytes": 54760,
+          "groups": {
+            "_pilot": {
+              "objects": 1,
+              "bytes": 1
+            },
+            "chunks": {
+              "objects": 3,
+              "bytes": 36854
+            },
+            "manifests": {
+              "objects": 1,
+              "bytes": 196
+            },
+            "overwritten": {
+              "objects": 4,
+              "bytes": 3783
+            },
+            "repo": {
+              "objects": 1,
+              "bytes": 1332
+            },
+            "snapshots": {
+              "objects": 4,
+              "bytes": 11019
+            },
+            "sources": {
+              "objects": 1,
+              "bytes": 397
+            },
+            "transactions": {
+              "objects": 4,
+              "bytes": 1178
+            }
+          }
+        }
+      }
+    },
+    {
+      "path": "/read/1",
+      "status": 200,
+      "elapsed_ms": 814.6688109999996,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 497.999872
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/2",
+      "status": 200,
+      "elapsed_ms": 706.3932339999992,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 374.000128
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/3",
+      "status": 200,
+      "elapsed_ms": 566.9743150000013,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 261.999872
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/4",
+      "status": 200,
+      "elapsed_ms": 623.6697399999994,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 256.999936
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/5",
+      "status": 200,
+      "elapsed_ms": 658.2759669999996,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 256.999936
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/6",
+      "status": 200,
+      "elapsed_ms": 759.8900439999998,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 266.000128
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/7",
+      "status": 200,
+      "elapsed_ms": 539.7612869999994,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 246.000128
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/read/8",
+      "status": 200,
+      "elapsed_ms": 583.8331099999996,
+      "body": {
+        "result": {
+          "snapshot": "TXKJQER9ZBAD5CBNNVZ0",
+          "valid": 10000,
+          "mask_differences": 0,
+          "mean_m": 0.00018665261646965518,
+          "stddev_m": 0.0015166712897508692,
+          "max_abs_m": 0.00914764404296875,
+          "read_ms": 248.999936
+        },
+        "cold_runtime": false,
+        "budget": {
+          "a": 1,
+          "b": 5,
+          "upload": 1,
+          "download": 38714,
+          "puts": 1,
+          "gets": 5,
+          "heads": 0,
+          "lists": 0,
+          "deletes": 0
+        }
+      }
+    },
+    {
+      "path": "/cleanup",
+      "status": 200,
+      "elapsed_ms": 304.13958699999966,
+      "body": {
+        "result": {
+          "deleted": 27,
+          "remaining": 0
+        },
+        "budget": {
+          "a": 2,
+          "b": 0,
+          "upload": 0,
+          "download": 0,
+          "puts": 0,
+          "gets": 0,
+          "heads": 0,
+          "lists": 2,
+          "deletes": 27
+        }
+      }
+    }
+  ],
+  "cleanup": {
+    "cleaned": true,
+    "error": null,
+    "worker_deleted": true,
+    "bucket_deleted": true,
+    "worker_absence_code": 10007,
+    "bucket_absence_code": 10006,
+    "verified_at_utc": "2026-12-18T03:08:14Z"
+  },
+  "dry_run_wasm_sha256": "b9c47877559ead020908161cb9e85e0f651ebcb97a994184e3dcd6da796214c8",
+  "dry_run_module_sha256": "08f626fa5d84d40a440979bf7771ec45c85b99f667e90dcfbea8427edd6da8a5",
+  "worker_initial_version": "b78548f2-e9f1-4d8a-9474-fd23816dfe2f"
+}
