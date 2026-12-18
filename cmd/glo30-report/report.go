@@ -13,18 +13,19 @@ import (
 const maxMetadata = 128 << 20
 
 type report struct {
-	Version      int            `json:"version"`
-	FullGrid     bool           `json:"full_62_zone_layout"`
-	NativeRef    string         `json:"native_ref"`
-	FinalRef     string         `json:"final_ref"`
-	Layout       layerLayout    `json:"layout"`
-	MissingZones []string       `json:"missing_zones"`
-	Retained     retainedReport `json:"retained"`
-	Native       snapshotReport `json:"native"`
-	Final        snapshotReport `json:"final"`
-	Lock         lockReport     `json:"source_lock"`
-	History      historyReport  `json:"history"`
-	Samples      []readSample   `json:"pinned_final_reads"`
+	Version          int               `json:"version"`
+	FullGrid         bool              `json:"full_62_zone_layout"`
+	NativeRef        string            `json:"native_ref"`
+	FinalRef         string            `json:"final_ref"`
+	Layout           layerLayout       `json:"layout"`
+	MissingZones     []string          `json:"missing_zones"`
+	Retained         retainedReport    `json:"retained"`
+	Native           snapshotReport    `json:"native"`
+	Final            snapshotReport    `json:"final"`
+	Lock             lockReport        `json:"source_lock"`
+	History          historyReport     `json:"history"`
+	Samples          []readSample      `json:"pinned_final_reads"`
+	SourceComparison *sourceComparison `json:"direct_source_comparison,omitempty"`
 }
 
 func resolveImmutable(ctx context.Context, repo *icechunk.Repository, ref string) (icechunk.SnapshotID, error) {
@@ -65,7 +66,7 @@ func sameNative(native, final snapshotReport) error {
 	return nil
 }
 
-func inspect(ctx context.Context, path, nativeRef, finalRef string, metadataOnly bool) (*report, error) {
+func inspect(ctx context.Context, path, nativeRef, finalRef string, metadataOnly bool, comparison *sourceOptions) (*report, error) {
 	release, err := lockCompletedRun(path)
 	if err != nil {
 		return nil, err
@@ -144,6 +145,12 @@ func inspect(ctx context.Context, path, nativeRef, finalRef string, metadataOnly
 	}
 	if !metadataOnly {
 		r.Samples, err = sampleReads(ctx, st, opts, finalID, layout, r.Final)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if comparison != nil {
+		r.SourceComparison, err = compareSources(ctx, st, opts, finalID, r, *comparison)
 		if err != nil {
 			return nil, err
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,7 +56,7 @@ func TestLocalMosaicReport(t *testing.T) {
 	if err := db.Repository().CreateTag(ctx, "final", final.Snapshot); err != nil {
 		t.Fatal(err)
 	}
-	r, err := inspect(ctx, root, "tag:native", final.Snapshot.String(), false)
+	r, err := inspect(ctx, root, "tag:native", final.Snapshot.String(), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +72,19 @@ func TestLocalMosaicReport(t *testing.T) {
 		}
 	}
 	t.Logf("native: %+v, manifests %+v; final: %+v, manifests %+v; retained %+v", r.Native.Chunks, r.Native.ManifestObjects, r.Final.Chunks, r.Final.ManifestObjects, r.Retained)
+	reader, err := db.Reader(ctx, icechunk.AtSnapshot(final.Snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, z := range zones {
+		w, actual, err := populatedSample(ctx, reader, z, r.Final.Zones[int(z)-1].Levels[0], lock.ChunkCells)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.Rows > 16 || w.Cols > 16 || !slices.ContainsFunc(actual, func(v float64) bool { return !math.IsNaN(v) }) {
+			t.Fatalf("populated sample did not contain an elevation: %+v", w)
+		}
+	}
 	args := []string{"-repo", root, "-native", "native", "-final", "final", "-metadata-only"}
 	var output bytes.Buffer
 	if err := run(ctx, args, &output, io.Discard); err == nil {
@@ -80,10 +94,10 @@ func TestLocalMosaicReport(t *testing.T) {
 	if err := run(ctx, append(args, "-allow-partial"), &output, io.Discard); err != nil || !json.Valid(output.Bytes()) {
 		t.Fatalf("partial report failed: %v", err)
 	}
-	if _, err := inspect(ctx, root, "final", "native", true); err == nil {
+	if _, err := inspect(ctx, root, "final", "native", true, nil); err == nil {
 		t.Fatal("accepted reversed ancestry")
 	}
-	if _, err := inspect(ctx, root, "main", "final", true); err == nil {
+	if _, err := inspect(ctx, root, "main", "final", true, nil); err == nil {
 		t.Fatal("accepted a mutable branch")
 	}
 	session, err := db.Repository().ReadonlySession(ctx, icechunk.AtTag("final"))
@@ -119,7 +133,7 @@ func TestLocalMosaicReport(t *testing.T) {
 					t.Fatal(err)
 				}
 			}()
-			if _, err := inspect(ctx, root, "native", "final", true); err == nil {
+			if _, err := inspect(ctx, root, "native", "final", true, nil); err == nil {
 				t.Fatal("accepted missing object")
 			}
 		})
@@ -132,7 +146,7 @@ func TestLocalMosaicReport(t *testing.T) {
 	if err := os.WriteFile(key, make([]byte, len(original)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inspect(ctx, root, "native", "final", true); err == nil {
+	if _, err := inspect(ctx, root, "native", "final", true, nil); err == nil {
 		t.Fatal("accepted malformed manifest with its original length")
 	}
 }
@@ -212,7 +226,7 @@ func TestFullCatalogCompletionEvidence(t *testing.T) {
 	if err := db.Repository().CreateTag(ctx, "overview/copernicus-glo30/"+hash, final); err != nil {
 		t.Fatal(err)
 	}
-	r, err := inspect(ctx, root, tag, final.String(), true)
+	r, err := inspect(ctx, root, tag, final.String(), true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

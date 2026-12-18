@@ -55,11 +55,47 @@ full run's locked plan and complete ordered history are checked. Metadata is
 read locally, payload sizes are obtained by stat, and only the bounded sample
 windows decode chunk payloads. Historical retained objects that are not
 referenced by either selected snapshot are counted without decoding them.
-The report contains no source network requests. Source-sampling and independent
-GDAL comparisons are separate validation steps; the report alone measures
-stored data readability and coverage at the chunk level.
+The report contains no source network requests. Without the optional direct
+source comparison below, it measures stored data readability and coverage at
+chunk level. Independent GDAL comparisons remain a separate accuracy check.
 
 The report command itself makes no repository writes. On any verification
 failure the process exits nonzero. Latency measurements depend on the local host
 and disk cache. The output can be retained alongside the approved plan and
 source/download manifests to document the exact build.
+
+## Optional direct comparison of downloaded source and pinned output
+
+Use the same original catalog, finalized download manifest and local tile
+root as the full ingest. The command validates both original manifest hashes,
+file sizes, tile count and total source bytes against the locked full plan.
+Keep these inputs immutable during the comparison. Add these options to the
+command above:
+
+```sh
+  -catalog /path/to/catalog.jsonl \
+  -downloads /path/to/downloads.jsonl \
+  -tiles /path/to/tiles \
+  -source-verify-bytes 16000000000 \
+  -source-range-reads 200000 \
+  -source-range-bytes 16000000000
+```
+
+The three positive caps are required and limit actual local TIFF SHA-256
+verification bytes, range operations and range bytes reserved, including failed
+attempts. These example caps permit at most 16 GB in each byte category and
+200,000 range operations. Choose caps appropriate for the catalog's maximum
+file size and routing geometry, including polar windows.
+
+One stored native chunk per populated zone is decoded to select a deterministic
+window (at most 16×16 cells) centered on a finite elevation. The local catalog
+router samples that exact window, with the exact zone Holds mask applied to
+cell centers. Every valid value must match after float32 encoding and every
+invalid cell must remain invalid. Any mismatch, changed source, or exceeded
+I/O cap fails the command. The JSON `direct_source_comparison` records the
+window coordinates, valid and invalid counts, maximum error, empty zones,
+verified tile count and actual reserved local read counters. Empty zones have
+no stored native sample. This comparison also works with `-metadata-only` to
+skip the separate latency samples. It tests the final pinned data against the
+same source sampler used by the full run and does not replace an independent
+GDAL reference.
