@@ -2,6 +2,7 @@ package glo30
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -13,6 +14,8 @@ import (
 // 1000-cell output chunk intersects at most four bins. Keep the exact
 // conservative tile window in each bin, to reject other tiles in that bin.
 const binCells = uint64(space.SquareM / 25)
+
+var errTileLimit = errors.New("glo30: window exceeds its tile limit")
 
 type bin struct {
 	zone     space.Zone
@@ -123,7 +126,7 @@ func (r *Router) tileIDs(w space.Window) ([]int, error) {
 			seen[tile.id] = true
 			ids = append(ids, tile.id)
 			if len(ids) > r.maxTiles {
-				return nil, fmt.Errorf("glo30: window exceeds the %d-tile limit", r.maxTiles)
+				return nil, fmt.Errorf("%w (%d tiles)", errTileLimit, r.maxTiles)
 			}
 		}
 	}
@@ -140,8 +143,9 @@ func intersects(a, b space.Window) bool {
 // those candidates with the exact polar stereographic geographic bounds:
 // latitude is radial about the pole and longitude is its azimuth. The
 // latitude extremes occur at a corner or the closest point to the pole;
-// the longitude extremes are at corners unless the rectangle touches the
-// pole, in which case the conservative interval contains all longitudes.
+// the longitude extremes are at corners unless the rectangle surrounds the
+// pole. A pole on an edge or corner only needs the hemisphere or quadrant
+// occupied by the interior of the destination cells.
 func polarBounds(w space.Window) (space.Box, error) {
 	l := w.Layout()
 	x0, x1 := l.XEdge(w.Col), l.XEdge(w.Col+w.Cols)
@@ -156,7 +160,8 @@ func polarBounds(w space.Window) (space.Box, error) {
 		return space.Box{}, err
 	}
 	closestX, closestY := min(max(px, x0), x1), min(max(py, y0), y1)
-	containsPole := closestX == px && closestY == py
+	const poleTolerance = 1e-7 // metres; a grid-edge pole may round slightly
+	containsPole := px > x0+poleTolerance && px < x1-poleTolerance && py > y0+poleTolerance && py < y1-poleTolerance
 	points := [5][2]float64{{x0, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {closestX, closestY}}
 	var lons []float64
 	b := space.Box{West: -180, East: 180, South: 90, North: -90}
@@ -166,7 +171,7 @@ func polarBounds(w space.Window) (space.Box, error) {
 			return space.Box{}, err
 		}
 		b.South, b.North = min(b.South, lat), max(b.North, lat)
-		if i < 4 {
+		if i < 4 && (math.Abs(p[0]-px) > poleTolerance || math.Abs(p[1]-py) > poleTolerance) {
 			lons = append(lons, space.WrapLon(lon))
 		}
 	}

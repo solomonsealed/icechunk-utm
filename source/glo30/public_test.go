@@ -125,44 +125,33 @@ func TestRecordedCatalog(t *testing.T) {
 	}
 
 	// Use the existing independent gdalwarp reference for the N70 E023 tile.
-	// This window is interior to one tile, so the real pinned Raster suffices
-	// for this check. Cross-tile sampling will use the mosaic sampler.
+	// Exercise the complete routed Source.Fill entry point on this interior
+	// window, in addition to the identity-checked metadata leases above.
 	layout := space.Layout{Zone: 35, Level: space.M25}
 	row, col, ok := layout.CellOf(385150+12.5, 7825725-12.5)
 	if !ok {
 		t.Fatal("recorded destination is outside the grid")
 	}
 	w := space.Window{Zone: 35, Level: space.M25, Row: row, Col: col, Rows: 16, Cols: 16}
-	if err := r.WithWindow(ctx, w, func(ts []TileRaster) error {
-		for _, tile := range ts {
-			if tile.Lat != 70 || tile.Lon != 23 {
-				continue
-			}
-			got, valid := make([]float64, w.Len()), make([]bool, w.Len())
-			if err := tile.Raster.Fill(ctx, w, got, valid); err != nil {
-				return err
-			}
-			want, err := os.ReadFile("../../consistency/testdata/copernicus_N70_E023_35.bin")
-			if err != nil {
-				return err
-			}
-			maxDiff := 0.0
-			for i, value := range got {
-				j := (i/16*100 + i%16) * 4
-				x := float64(math.Float32frombits(binary.LittleEndian.Uint32(want[j:])))
-				if !valid[i] || math.IsNaN(x) {
-					return fmt.Errorf("unexpected cell validity at %d", i)
-				}
-				maxDiff = max(maxDiff, math.Abs(value-x))
-			}
-			if !(maxDiff <= 0.05) {
-				return fmt.Errorf("GDAL maximum difference %g m", maxDiff)
-			}
-			t.Logf("256 actual N70 E023 cells agree with GDAL within %.6f m; all live checks: %d GETs, %d requested bytes", maxDiff, requests.Load(), bytesRequested.Load())
-			return nil
-		}
-		return fmt.Errorf("router omitted the GDAL reference tile")
-	}); err != nil {
+	got, valid := make([]float64, w.Len()), make([]bool, w.Len())
+	if err := r.Fill(ctx, w, got, valid); err != nil {
 		t.Fatal(err)
 	}
+	want, err := os.ReadFile("../../consistency/testdata/copernicus_N70_E023_35.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxDiff := 0.0
+	for i, value := range got {
+		j := (i/16*100 + i%16) * 4
+		x := float64(math.Float32frombits(binary.LittleEndian.Uint32(want[j:])))
+		if !valid[i] || math.IsNaN(x) {
+			t.Fatalf("unexpected cell validity at %d", i)
+		}
+		maxDiff = max(maxDiff, math.Abs(value-x))
+	}
+	if !(maxDiff <= 0.05) {
+		t.Fatalf("GDAL maximum difference %g m", maxDiff)
+	}
+	t.Logf("256 routed N70 E023 cells agree with GDAL within %.6f m; all live checks: %d GETs, %d requested bytes", maxDiff, requests.Load(), bytesRequested.Load())
 }
