@@ -17,6 +17,8 @@ import (
 const (
 	overviewLayerKey = "utm:overviews_of"
 	overviewBaseKey  = "utm:overviews_base"
+	overviewZoneKey  = "utm:overviews_zone"
+	overviewSinceKey = "utm:overviews_since"
 )
 
 // OverviewOptions tunes RebuildOverviews.
@@ -26,6 +28,21 @@ type OverviewOptions struct {
 	// reflects, or nothing, which rebuilds from every native chunk. A rebuild
 	// from nothing doesn't clear overview cells whose fine chunks were deleted.
 	Since *icechunk.Version
+	// Zone selects one zone for a checkpointed rebuild (zero rebuilds the
+	// whole layer as usual). A zone rebuild requires an explicit Since,
+	// NativeSnapshot and ExpectedSnapshot. It commits a checkpoint even if
+	// there were no changed overview chunks.
+	Zone space.Zone
+	// NativeSnapshot pins the native data to which this zone's overviews
+	// correspond. The selected zone's native chunk identities must still
+	// agree with it at the branch tip.
+	NativeSnapshot icechunk.SnapshotID
+	// ExpectedSnapshot requires the exact branch tip. A changed tip fails
+	// with ErrConflict without retrying or rebasing.
+	ExpectedSnapshot icechunk.SnapshotID
+	// Progress reports each successfully processed parent chunk, including
+	// chunks that did not change. The callback runs before the zone commit.
+	Progress func(zone space.Zone, level space.Level)
 }
 
 // RebuildOverviews catches a layer's overviews up with its native level, in a
@@ -37,9 +54,12 @@ func (db *DB) RebuildOverviews(ctx context.Context, layer string, opts *Overview
 	if opts == nil {
 		opts = &OverviewOptions{}
 	}
+	if opts.Zone != 0 && (opts.Since == nil || opts.NativeSnapshot == (icechunk.SnapshotID{}) || opts.ExpectedSnapshot == (icechunk.SnapshotID{})) {
+		return nil, fmt.Errorf("utmdb: a zone overview checkpoint needs explicit since, native and expected snapshots")
+	}
 	for attempt := 1; ; attempt++ {
 		res, err := db.rebuild(ctx, layer, opts)
-		if err == nil || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
+		if err == nil || opts.ExpectedSnapshot != (icechunk.SnapshotID{}) || !errors.Is(err, icechunk.ErrConflict) || attempt == maxAttempts {
 			return res, err
 		}
 		if err := backoff(ctx, attempt); err != nil {
@@ -58,15 +78,73 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 		return nil, err
 	}
 	base := s.SnapshotID()
+	checkTip := opts.ExpectedSnapshot != (icechunk.SnapshotID{})
+	if checkTip && base != opts.ExpectedSnapshot {
+		return nil, &icechunk.ConflictError{Branch: db.Branch, Expected: opts.ExpectedSnapshot, Actual: base}
+	}
+	zones := l.zones
+	var native *icechunk.Session
+	if opts.Zone != 0 {
+		if !l.hasZone(opts.Zone) {
+			return nil, fmt.Errorf("%w: %s in %q", ErrZone, opts.Zone, layer)
+		}
+		zones = []space.Zone{opts.Zone}
+		native, err = db.repo.ReadonlySession(ctx, icechunk.AtSnapshot(opts.NativeSnapshot))
+		if err != nil {
+			return nil, err
+		}
+	}
 	from, err := db.overviewBase(ctx, layer, opts.Since)
 	if err != nil {
 		return nil, err
 	}
+	if native != nil {
+		// The baseline must precede the pinned native snapshot on this
+		// branch: a checkpoint for an unrelated branch cannot establish
+		// that this zone's pyramid reflects its native data.
+		nativeSeen, sinceSeen := false, false
+		for si, err := range db.repo.Ancestry(ctx, icechunk.AtSnapshot(base)) {
+			if err != nil {
+				return nil, err
+			}
+			if si.ID == opts.NativeSnapshot {
+				nativeSeen = true
+			}
+			if nativeSeen && si.ID == from.SnapshotID() {
+				sinceSeen = true
+				break
+			}
+		}
+		if !sinceSeen {
+			return nil, fmt.Errorf("utmdb: overview checkpoint's native snapshot and baseline must be on branch ancestry")
+		}
+	}
 	res := &Result{Chunks: map[space.Zone]int{}}
 	total := 0
-	for _, z := range l.zones {
+	for _, z := range zones {
 		for _, v := range l.Variables {
-			dirty, err := changedChunks(ctx, from, s, arrayPath(z, layer, l.native, v.Name))
+			path := arrayPath(z, layer, l.native, v.Name)
+			if native != nil {
+				a, err := native.Node(path)
+				if err != nil {
+					return nil, err
+				}
+				b, err := s.Node(path)
+				if err != nil {
+					return nil, err
+				}
+				if !bytes.Equal(a.ZarrMetadata, b.ZarrMetadata) {
+					return nil, fmt.Errorf("utmdb: native array metadata in zone %s changed after the pinned snapshot: %w", z, icechunk.ErrConflict)
+				}
+				changed, err := changedChunks(ctx, native, s, path)
+				if err != nil {
+					return nil, err
+				}
+				if len(changed) != 0 {
+					return nil, fmt.Errorf("utmdb: native data in zone %s changed after the pinned snapshot: %w", z, icechunk.ErrConflict)
+				}
+			}
+			dirty, err := changedChunks(ctx, from, s, path)
 			if err != nil {
 				return nil, err
 			}
@@ -76,7 +154,7 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 				if !ok {
 					break
 				}
-				next, err := rebuildLevel(ctx, s, l, z, v, fine, parent, factor, dirty)
+				next, err := rebuildLevel(ctx, s, l, z, v, fine, parent, factor, dirty, opts.Progress)
 				if err != nil {
 					return nil, err
 				}
@@ -86,13 +164,18 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 			}
 		}
 	}
-	if total == 0 {
+	if total == 0 && opts.Zone == 0 {
 		return res, nil
 	}
-	id, err := s.Commit(ctx, fmt.Sprintf("overviews of %s: %d chunks", layer, total), &icechunk.CommitOptions{
-		Rebase:   true,
-		Metadata: map[string]any{overviewLayerKey: layer, overviewBaseKey: base.String()},
-	})
+	metadata := map[string]any{overviewLayerKey: layer, overviewBaseKey: base.String()}
+	message := fmt.Sprintf("overviews of %s: %d chunks", layer, total)
+	if opts.Zone != 0 {
+		metadata[overviewBaseKey] = opts.NativeSnapshot.String()
+		metadata[overviewZoneKey] = opts.Zone.String()
+		metadata[overviewSinceKey] = from.SnapshotID().String()
+		message = fmt.Sprintf("overviews of %s, zone %s: %d chunks", layer, opts.Zone, total)
+	}
+	id, err := s.Commit(ctx, message, &icechunk.CommitOptions{Rebase: !checkTip, Metadata: metadata, AllowEmpty: opts.Zone != 0})
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +192,7 @@ func (db *DB) overviewBase(ctx context.Context, layer string, since *icechunk.Ve
 		if err != nil {
 			return nil, err
 		}
-		if si.Metadata[overviewLayerKey] != layer {
+		if si.Metadata[overviewLayerKey] != layer || si.Metadata[overviewZoneKey] != nil {
 			continue
 		}
 		text, _ := si.Metadata[overviewBaseKey].(string)
@@ -202,7 +285,7 @@ func sameManifests(a, b *icechunk.Node) bool {
 
 // rebuildLevel recomputes the blocks of a coarse level under changed fine
 // chunks, and returns the coarse chunks that changed.
-func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z space.Zone, v varInfo, fine, coarse space.Level, factor int, dirty [][]uint32) ([][]uint32, error) {
+func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z space.Zone, v varInfo, fine, coarse space.Level, factor int, dirty [][]uint32, progress func(space.Zone, space.Level)) ([][]uint32, error) {
 	fa, err := icezarr.OpenArray(ctx, s, arrayPath(z, l.Name, fine, v.Name), nil)
 	if err != nil {
 		return nil, err
@@ -310,6 +393,9 @@ func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z spac
 				return nil, err
 			}
 			out = append(out, p)
+		}
+		if progress != nil {
+			progress(z, coarse)
 		}
 	}
 	return out, nil
