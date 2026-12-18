@@ -1076,6 +1076,58 @@ func TestRead(t *testing.T) {
 	}
 }
 
+// A point on a cell edge is in the cell CellOf names: an Update of a point
+// source writes that cell, and a Read of the point returns it (#80).
+func TestPointOnCellEdgeReadAndUpdate(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, elevation); err != nil {
+		t.Fatal(err)
+	}
+	five := func(lon, lat float64) (float64, bool) { return 5, true }
+	for _, c := range []struct {
+		name     string
+		lon, lat float64
+		zone     space.Zone
+		row, col uint64
+	}{
+		{"off any edge", 14.9, 47.1, 33, 167348, 15696},
+		{"zone 32 central meridian", 9, 47.1, 32, 167348, 16000},
+		{"equator", 14.9, 0, 33, 376000, 15554},
+		{"north pole", 0, 90, space.UPSNorth, 80000, 80000},
+	} {
+		// The neighbourhood first, so the cell holds data even if the point's
+		// own Update writes nothing.
+		around := space.Box{West: c.lon - 0.001, South: max(c.lat-0.001, -90), East: c.lon + 0.001, North: min(c.lat+0.001, 90)}
+		if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: source.Func{Box: around, At: five}}); err != nil {
+			t.Fatal(err)
+		}
+		pt := space.Box{West: c.lon, South: c.lat, East: c.lon, North: c.lat}
+		res, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: arrayCell{pt, 7}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Snapshot == (icechunk.SnapshotID{}) || len(res.Chunks) != 1 || res.Chunks[c.zone] != 1 {
+			t.Errorf("%s: the point's Update wrote %v, want one chunk of zone %s", c.name, res.Chunks, c.zone)
+		}
+		r, err := db.Reader(ctx, icechunk.AtBranch(db.Branch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps, err := r.Read(ctx, "surface", pt, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := space.Window{Zone: c.zone, Level: space.M25, Row: c.row, Col: c.col, Rows: 1, Cols: 1}
+		if len(ps) != 1 || ps[0].Window != want {
+			t.Errorf("%s: Read of the point returned %d pieces, want one of %+v", c.name, len(ps), want)
+			continue
+		}
+		if v := ps[0].Float64s()[0]; v != 7 {
+			t.Errorf("%s: the point reads %g, want 7", c.name, v)
+		}
+	}
+}
+
 func checkPieces(t *testing.T, ps []*Piece) {
 	t.Helper()
 	for _, p := range ps {
