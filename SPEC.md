@@ -105,9 +105,11 @@ sources/<source>/<hash>.lock.json   a lock an ingest read: <hash> is the hex SHA
    `utm:ingest` on the layer's group in that zone, which chunk writes don't touch:
    an object keyed by source name, each entry `{"lock": <hash>, "variable": <name>,
    "at": <index before (y, x)>, "chunks": <written>}`. A rerun skips a zone whose
-   entry names the same lock, variable and index. Once every zone is done, the tip
-   is tagged `ingest/<source>/<YYYY-MM-DD>`. A release is tagged `v<YYYY.MM>` once
-   overviews are rebuilt after it. Readers and exports pin a tag or snapshot.
+   entry names the same lock, variable and index. Once every zone of the layer that
+   the source reaches is done, by one ingest or by several that each take some
+   zones, the tip is tagged `ingest/<source>/<YYYY-MM-DD>`. A release is tagged
+   `v<YYYY.MM>` once overviews are rebuilt after it. Readers and exports pin a tag
+   or snapshot.
 
 Commit metadata keys:
 

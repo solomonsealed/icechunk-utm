@@ -37,7 +37,9 @@ type IngestOptions struct {
 	// lock skips the zones it finished.
 	Lock []byte
 	// Zones limits the ingest to some zones. Otherwise it is every zone the
-	// source's bounds or coverage reach, each of which the layer has to use.
+	// source's bounds or coverage reach, each of which the layer has to use. A
+	// source ingested by several calls, each limited to some zones, is tagged
+	// by the call that finishes the last zone of the layer it reaches.
 	Zones []space.Zone
 	// ZoneConcurrency is the zones ingested at once, 1 if zero. Each commits on
 	// its own, so different zones never conflict.
@@ -48,7 +50,8 @@ type IngestOptions struct {
 	// and completed zone commits. It may be called concurrently by zone and
 	// chunk workers. A nil callback is free of progress notifications.
 	Progress func(IngestProgress)
-	// Tag is cut at the branch's tip once every zone is done:
+	// Tag is cut at the branch's tip once every zone of the layer that the
+	// source reaches is done, by this call or an earlier one:
 	// ingest/<Source>/<date>, with today's date in UTC, if empty.
 	Tag string
 }
@@ -79,6 +82,11 @@ type IngestResult struct {
 	// points at. Both are zero if the ingest didn't finish.
 	Tag    string
 	Tagged icechunk.SnapshotID
+	// Remaining, after a call that returns no error, are the zones of the
+	// layer that the source reaches and whose state at the tip doesn't name
+	// the lock yet, such as those left out of IngestOptions.Zones. The tag
+	// waits for them.
+	Remaining []space.Zone
 }
 
 // ingestState is what a zone's state says of one source: the lock it was
@@ -112,7 +120,10 @@ func LockKey(source, hash string) string {
 // object of its own, and commit metadata holds only its hash: every commit
 // rewrites the repo object, which keeps all of it.
 //
-// Once every zone is done, Ingest tags the branch's tip. Overviews aren't
+// Once every zone of the layer that the source reaches is done, Ingest tags the
+// branch's tip. Those zones can be done by several calls, each limited to some
+// of them by IngestOptions.Zones: the call that finishes the last one tags the
+// tip, and the others report the zones that remain. Overviews aren't
 // touched: rebuild them with RebuildOverviews, then cut a release tag such as
 // v2026.12 at that commit.
 func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*IngestResult, error) {
@@ -152,9 +163,15 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 	for _, w := range u.windows {
 		byZone[w.Zone] = append(byZone[w.Zone], w)
 	}
+	// reach is every zone of the layer the source reaches, which the tag waits
+	// for whatever opts.Zones holds.
+	var reach []space.Zone
 	var todo []ingestZonePlan
 	for _, zone := range space.Zones() {
 		windows := byZone[zone]
+		if len(windows) > 0 && l.hasZone(zone) {
+			reach = append(reach, zone)
+		}
 		if len(windows) == 0 || (opts.Zones != nil && !slices.Contains(opts.Zones, zone)) {
 			continue
 		}
@@ -184,19 +201,24 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 		return res, err
 	}
 
-	tag := opts.Tag
-	if tag == "" {
-		tag = fmt.Sprintf("ingest/%s/%s", opts.Source, time.Now().UTC().Format(time.DateOnly))
-	}
+	// The source is done once the tip names the lock in every zone it reaches:
+	// zones left out of opts.Zones may be done by an earlier call, or not yet.
 	tip, err := db.repo.LookupBranch(ctx, db.Branch)
 	if err != nil {
 		return res, err
+	}
+	if res.Remaining, err = db.notDone(ctx, tip, l.Name, opts.Source, want, reach); err != nil || res.Remaining != nil {
+		return res, err
+	}
+	tag := opts.Tag
+	if tag == "" {
+		tag = fmt.Sprintf("ingest/%s/%s", opts.Source, time.Now().UTC().Format(time.DateOnly))
 	}
 	err = db.repo.CreateTag(ctx, tag, tip)
 	if errors.Is(err, icechunk.ErrAlreadyExists) {
 		// A rerun of a finished ingest: the tag stands if it marks this one.
 		if tip, err = db.repo.LookupTag(ctx, tag); err == nil {
-			err = db.checkTag(ctx, tag, tip, l.Name, opts.Source, want, todo, res.Skipped)
+			err = db.checkTag(ctx, tag, tip, l.Name, opts.Source, want, reach)
 		}
 	}
 	if err != nil {
@@ -439,25 +461,35 @@ func setZoneState(ctx context.Context, s *icechunk.Session, layer string, z spac
 	return s.SetMetadata(ctx, path, b)
 }
 
-// checkTag checks that an existing tag marks this ingest done: every zone it
-// covers names the lock there.
-func (db *DB) checkTag(ctx context.Context, tag string, id icechunk.SnapshotID, layer, source string, want ingestState, todo []ingestZonePlan, skipped []space.Zone) error {
+// notDone returns the zones whose state at snapshot id doesn't name the
+// ingest want of source, in the order given: nil if there are none.
+func (db *DB) notDone(ctx context.Context, id icechunk.SnapshotID, layer, source string, want ingestState, zones []space.Zone) ([]space.Zone, error) {
 	s, err := db.repo.ReadonlySession(ctx, icechunk.AtSnapshot(id))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	zones := slices.Clone(skipped)
-	for _, plan := range todo {
-		zones = append(zones, plan.zone)
-	}
+	var left []space.Zone
 	for _, z := range zones {
 		st, err := zoneState(s, layer, z, source)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !st.same(want) {
-			return fmt.Errorf("utmdb: tag %s exists, and marks another ingest of %s in zone %s: %w", tag, source, z, icechunk.ErrAlreadyExists)
+			left = append(left, z)
 		}
+	}
+	return left, nil
+}
+
+// checkTag checks that an existing tag marks this ingest done: every zone of
+// the layer the source reaches names the lock there.
+func (db *DB) checkTag(ctx context.Context, tag string, id icechunk.SnapshotID, layer, source string, want ingestState, reach []space.Zone) error {
+	left, err := db.notDone(ctx, id, layer, source, want, reach)
+	if err != nil {
+		return err
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("utmdb: tag %s exists, and marks another ingest of %s in zone %s: %w", tag, source, left[0], icechunk.ErrAlreadyExists)
 	}
 	return nil
 }
