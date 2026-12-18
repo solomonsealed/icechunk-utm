@@ -72,7 +72,8 @@ type Patch struct {
 // UpdateOptions tunes Update.
 type UpdateOptions struct {
 	// Job identifies the update. Queues deliver at least once, so an update
-	// whose job already committed returns that commit and writes nothing.
+	// whose job already committed returns that commit and writes nothing,
+	// including when that commit lands while this update runs.
 	Job string
 	// Message is the commit message.
 	Message string
@@ -127,13 +128,6 @@ func (db *DB) Update(ctx context.Context, opts *UpdateOptions, patches ...Patch)
 	}
 	if opts.Job != "" {
 		md[jobKey] = opts.Job
-		id, found, err := db.findJob(ctx, opts.Job)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			return &Result{Snapshot: id, Chunks: map[space.Zone]int{}, AlreadyApplied: true}, nil
-		}
 	}
 	var assumed []string
 	var frames []map[string]any
@@ -184,9 +178,10 @@ func backoff(ctx context.Context, attempt int) error {
 	}
 }
 
-func (db *DB) findJob(ctx context.Context, job string) (icechunk.SnapshotID, bool, error) {
+// findJob looks for a commit of job in the ancestry of snapshot from.
+func (db *DB) findJob(ctx context.Context, job string, from icechunk.SnapshotID) (icechunk.SnapshotID, bool, error) {
 	n := 0
-	for si, err := range db.repo.Ancestry(ctx, icechunk.AtBranch(db.Branch)) {
+	for si, err := range db.repo.Ancestry(ctx, icechunk.AtSnapshot(from)) {
 		if err != nil {
 			return icechunk.SnapshotID{}, false, err
 		}
@@ -204,6 +199,19 @@ func (db *DB) apply(ctx context.Context, opts *UpdateOptions, md map[string]any,
 	s, err := db.repo.WritableSession(ctx, db.Branch)
 	if err != nil {
 		return nil, err
+	}
+	// Look for the job from the snapshot this session starts at, on every
+	// attempt, not from a separate read of the branch. A delivery of the same
+	// job that commits after that wrote the chunks this one writes, so Commit
+	// refuses to rebase over it, and the next attempt finds it here.
+	if opts.Job != "" {
+		id, found, err := db.findJob(ctx, opts.Job, s.SnapshotID())
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return &Result{Snapshot: id, Chunks: map[space.Zone]int{}, AlreadyApplied: true}, nil
+		}
 	}
 	checkTip := opts.ExpectedSnapshot != (icechunk.SnapshotID{})
 	if checkTip && s.SnapshotID() != opts.ExpectedSnapshot {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
@@ -703,6 +704,126 @@ func TestJobRunsOnce(t *testing.T) {
 	if !again.AlreadyApplied || again.Snapshot != first.Snapshot || commits(t, db) != before {
 		t.Errorf("second run: %+v, first %v", again, first.Snapshot)
 	}
+}
+
+// hookSource runs hook the first time it is asked for cells.
+type hookSource struct {
+	source.Func
+	once sync.Once
+	hook func()
+}
+
+func (h *hookSource) Fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error {
+	h.once.Do(h.hook)
+	return h.Func.Fill(ctx, w, dst, valid)
+}
+
+// Two deliveries of one job that overlap: the second must find the first's
+// commit wherever it lands, and not add again (#79).
+func TestJobDeliveriesOverlap(t *testing.T) {
+	box := space.Box{West: 15, South: 47, East: 15.01, North: 47.01}
+	three := source.Func{Box: box, At: func(lon, lat float64) (float64, bool) { return 3, true }}
+	add := func(old, new float64) float64 {
+		if math.IsNaN(old) {
+			return new
+		}
+		return old + new
+	}
+	deliver := func(db *DB, src Source) (*Result, error) {
+		return db.Update(ctx, &UpdateOptions{Job: "job-1"}, Patch{Layer: "surface", Source: src, Merge: add})
+	}
+	// check requires that the late delivery reports the first's commit, that
+	// one commit carries the job, and that every cell holds 3, added once.
+	check := func(t *testing.T, db *DB, late, first *Result) {
+		t.Helper()
+		if !late.AlreadyApplied || late.Snapshot != first.Snapshot || len(late.Chunks) != 0 {
+			t.Errorf("late delivery returned %+v, want AlreadyApplied with snapshot %s", late, first.Snapshot)
+		}
+		n := 0
+		for si, err := range db.repo.Ancestry(ctx, icechunk.AtBranch(db.Branch)) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if si.Metadata[jobKey] == "job-1" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%d commits carry job-1, want 1", n)
+		}
+		r, err := db.Reader(ctx, icechunk.AtBranch(db.Branch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps, err := r.Read(ctx, "surface", box, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cells := 0
+		for _, p := range ps {
+			for _, v := range p.Float64s() {
+				if math.IsNaN(v) {
+					continue
+				}
+				if cells++; v != 3 {
+					t.Fatalf("a cell holds %g, want 3", v)
+				}
+			}
+		}
+		if cells == 0 {
+			t.Fatal("no cell holds the job's value")
+		}
+	}
+
+	// The first delivery commits while the second samples, so the second's
+	// commit conflicts and it runs again from the new tip.
+	t.Run("commit while sampling", func(t *testing.T) {
+		db := newDB(t)
+		if err := db.CreateLayer(ctx, elevation); err != nil {
+			t.Fatal(err)
+		}
+		var first *Result
+		slow := &hookSource{Func: three, hook: func() {
+			var err error
+			if first, err = deliver(db, three); err != nil || first.AlreadyApplied {
+				t.Errorf("first delivery: %+v, %v", first, err)
+			}
+		}}
+		late, err := deliver(db, slow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first == nil {
+			t.Fatal("the late delivery never sampled its source")
+		}
+		check(t, db, late, first)
+	})
+
+	// Another consumer's cached branch tip predates the first delivery's
+	// commit, which its writable session then starts from.
+	t.Run("stale consumer", func(t *testing.T) {
+		st := storage.NewMemory(nil)
+		db, err := Create(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateLayer(ctx, elevation); err != nil {
+			t.Fatal(err)
+		}
+		other, err := Open(ctx, st, &icechunk.Options{RepoInfoTTL: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := deliver(db, three)
+		if err != nil || first.AlreadyApplied {
+			t.Fatalf("first delivery: %+v, %v", first, err)
+		}
+		late, err := deliver(other, three)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, db, late, first)
+	})
 }
 
 func TestFrames(t *testing.T) {
