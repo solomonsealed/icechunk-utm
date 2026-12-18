@@ -190,11 +190,12 @@ func overviewTag(hash string) string { return "overview/" + sourceName + "/" + h
 
 // history tracks exactly what this single-plan repository has committed.
 // The layer's initial commit is followed by one native commit per zone and
-// either the sample pyramid commit or the full plan's per-zone checkpoints. Reject unrelated branch activity before any
-// resume writes. A completed all-nodata ingest may need no overview commit.
+// either the sample pyramid commit or the full plan's per-zone checkpoints.
+// Reject unrelated branch activity before any resume writes. A completed
+// all-nodata sample ingest may need no overview commit.
 type history struct {
 	layer         bool
-	completed     map[space.Zone]bool
+	completed     map[space.Zone]int
 	overviewZones map[space.Zone]bool
 	layerID       icechunk.SnapshotID
 	native        icechunk.SnapshotID
@@ -206,7 +207,7 @@ type history struct {
 
 func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string) (history, error) {
 	r := db.Repository()
-	h := history{completed: map[space.Zone]bool{}, overviewZones: map[space.Zone]bool{}}
+	h := history{completed: map[space.Zone]int{}, overviewZones: map[space.Zone]bool{}}
 	maxCommits := len(p.Zones) + 4
 	if p.Full != nil {
 		maxCommits += len(p.Zones)
@@ -238,30 +239,18 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 		h.native = log[2].ID
 		for _, si := range log[3:] {
 			if len(h.completed) < len(p.Zones) {
-				var zone space.Zone
-				if p.Full == nil {
-					zone = p.Zones[len(h.completed)] // existing serial sample histories
-				} else {
-					// Keep the native ingest's established compact metadata.
-					// Its canonical commit message identifies the zone; the
-					// layer state below independently verifies the lock.
-					message, ok := strings.CutPrefix(si.Message, fmt.Sprintf("ingest %s into %s, zone ", sourceName, layerName))
-					name, count, separated := strings.Cut(message, ": ")
-					n, countOK := strings.CutSuffix(count, " chunks")
-					chunks, nerr := strconv.Atoi(n)
-					var err error
-					zone, err = space.ParseZone(name)
-					if !ok || !separated || !countOK || nerr != nil || chunks < 0 || err != nil || zone.String() != name ||
-						!slices.Contains(p.Zones, zone) || h.completed[zone] {
-						return h, fmt.Errorf("unexpected or duplicate native zone in %s", si.ID)
-					}
-				}
-				prefix := fmt.Sprintf("ingest %s into %s, zone %s:", sourceName, layerName, zone)
-				if si.Metadata["utm:ingest"] != sourceName || si.Metadata["utm:lock"] != hash || !strings.HasPrefix(si.Message, prefix) {
-					return h, fmt.Errorf("unexpected commit %s while resuming zone %s", si.ID, zone)
+				// Maintain the established compact native commit metadata.
+				// The canonical message identifies the zone and chunk count;
+				// the layer state independently verifies both and the lock.
+				zone, chunks, err := zoneChunkMessage(si.Message, fmt.Sprintf("ingest %s into %s, zone ", sourceName, layerName))
+				_, duplicate := h.completed[zone]
+				if err != nil || !slices.Contains(p.Zones, zone) || duplicate ||
+					(p.Full == nil && zone != p.Zones[len(h.completed)]) ||
+					si.Metadata["utm:ingest"] != sourceName || si.Metadata["utm:lock"] != hash {
+					return h, fmt.Errorf("unexpected or duplicate native zone commit %s", si.ID)
 				}
 				h.native = si.ID
-				h.completed[zone] = true
+				h.completed[zone] = chunks
 				continue
 			}
 			if h.overviewed || si.Metadata["utm:overviews_of"] != layerName || si.Metadata["utm:overviews_base"] != h.native.String() {
@@ -275,15 +264,15 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 				return h, fmt.Errorf("overview checkpoint %s has a different layer baseline", si.ID)
 			}
 			if si.Metadata["utm:overviews_complete"] == hash {
-				if len(h.overviewZones) != len(p.Zones) || si.Metadata["utm:overviews_zone"] != nil {
+				if len(h.overviewZones) != len(p.Zones) || si.Metadata["utm:overviews_zone"] != nil || si.Message != "complete overviews of "+layerName {
 					return h, fmt.Errorf("overview completion precedes zone checkpoints")
 				}
 				h.overviewed = true
 				continue
 			}
 			name, _ := si.Metadata["utm:overviews_zone"].(string)
-			zone, err := space.ParseZone(name)
-			if err != nil || !slices.Contains(p.Zones, zone) || h.overviewZones[zone] || si.Metadata["utm:overviews_complete"] != nil {
+			zone, _, err := zoneChunkMessage(si.Message, "overviews of "+layerName+", zone ")
+			if err != nil || zone.String() != name || !slices.Contains(p.Zones, zone) || h.overviewZones[zone] || si.Metadata["utm:overviews_complete"] != nil {
 				return h, fmt.Errorf("unexpected or duplicate overview zone in %s", si.ID)
 			}
 			h.overviewZones[zone] = true
@@ -325,10 +314,26 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 	return h, nil
 }
 
+// Both ingest and overview transactions use the canonical "<prefix><zone>:
+// <count> chunks" format. A zone ID or count with a different spelling is
+// rejected so checkpoint recognition agrees with the actual commit writers.
+func zoneChunkMessage(message, prefix string) (space.Zone, int, error) {
+	rest, ok := strings.CutPrefix(message, prefix)
+	name, count, separated := strings.Cut(rest, ": ")
+	count, suffixed := strings.CutSuffix(count, " chunks")
+	chunks, countErr := strconv.Atoi(count)
+	zone, zoneErr := space.ParseZone(name)
+	if !ok || !separated || !suffixed || countErr != nil || chunks < 0 || strconv.Itoa(chunks) != count ||
+		zoneErr != nil || zone.String() != name {
+		return 0, 0, fmt.Errorf("invalid zone checkpoint message %q", message)
+	}
+	return zone, chunks, nil
+}
+
 // checkLayer verifies the layout and recorded per-zone state before any
 // additional writes. The commit history check also rules out intervening
 // updates by other clients of this dedicated local repository.
-func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, completed map[space.Zone]bool) error {
+func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, completed map[space.Zone]int) error {
 	s, err := db.Repository().ReadonlySession(ctx, icechunk.AtBranch("main"))
 	if err != nil {
 		return err
@@ -368,12 +373,14 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 			Lock     string   `json:"lock"`
 			Variable string   `json:"variable"`
 			At       []uint64 `json:"at"`
+			Chunks   int      `json:"chunks"`
 		}
 		if err := json.Unmarshal(raw, &states); err != nil {
 			return err
 		}
 		state := states[sourceName]
-		if (!completed[z] && len(states) != 0) || (completed[z] && (len(states) != 1 || state.Lock != hash || state.Variable != layerName || len(state.At) != 0)) {
+		chunks, done := completed[z]
+		if (!done && len(states) != 0) || (done && (len(states) != 1 || state.Lock != hash || state.Variable != layerName || len(state.At) != 0 || state.Chunks != chunks)) {
 			return fmt.Errorf("zone %s state differs from the locked ingest history", z)
 		}
 		for _, lv := range append([]space.Level{space.M25}, space.M25.Overviews()...) {
