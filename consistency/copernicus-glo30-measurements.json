@@ -1,0 +1,1327 @@
+{
+  "catalog_sha256": "60b9f981e63c88a2201b9ecacd8410d7eed5dc349886cea8a483fdd4335e0942",
+  "measurement_date_utc": "2026-12-18",
+  "base_commit": "89f4691a4ca4818260d2e957a065a09b4cb1f134",
+  "platform": "linux/amd64",
+  "go_version": "go1.26.12",
+  "run": "UTM_GLO30_MEASURE=1 go test ./consistency -run ^TestGLO30Measurements$ -count=1 -v -timeout 30m",
+  "request_budget": {
+    "max_requests": 3000,
+    "max_requested_bytes": 268435456,
+    "requests_used_including_validation": 100,
+    "requested_bytes_used_including_validation": 131739311
+  },
+  "elapsed_seconds": 41.836,
+  "results": [
+    {
+      "sample": "kansas",
+      "chunk_side": 1000,
+      "source": {
+        "requests": 5,
+        "requested_bytes": 9882089
+      },
+      "native_ms": 2587.057883,
+      "overview_ms": 146.784406,
+      "native_ops": {
+        "gets": 7,
+        "puts": 9,
+        "read_bytes": 6376,
+        "written_bytes": 2315929
+      },
+      "overview_ops": {
+        "gets": 10,
+        "puts": 12,
+        "read_bytes": 3112151,
+        "written_bytes": 810472
+      },
+      "cold_read_ms": 6.441227,
+      "warm_read_ms": 6.740631,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 2315328,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 2306037,
+        "written_bytes": 0
+      },
+      "retained_objects": 27,
+      "retained_bytes": 3132952,
+      "levels": [
+        {
+          "zone": "14",
+          "level": "25m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 1000000,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2306037,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "14",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 250000,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 624462,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "14",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 62500,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 166593,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "14",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 2500,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 8270,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "14",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 625,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2832,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 161
+        }
+      ]
+    },
+    {
+      "sample": "kansas",
+      "chunk_side": 250,
+      "source": {
+        "requests": 13,
+        "requested_bytes": 29584288
+      },
+      "native_ms": 4656.417166,
+      "overview_ms": 32.102892,
+      "native_ops": {
+        "gets": 7,
+        "puts": 14,
+        "read_bytes": 6360,
+        "written_bytes": 890646
+      },
+      "overview_ops": {
+        "gets": 16,
+        "puts": 13,
+        "read_bytes": 1187587,
+        "written_bytes": 309510
+      },
+      "cold_read_ms": 1.086958,
+      "warm_read_ms": 0.820787,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 156534,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 147049,
+        "written_bytes": 0
+      },
+      "retained_objects": 33,
+      "retained_bytes": 1206698,
+      "levels": [
+        {
+          "zone": "14",
+          "level": "25m",
+          "candidate_chunks": 6,
+          "stored_chunks": 6,
+          "valid_cells": 375000,
+          "candidate_raw_bytes": 1500000,
+          "encoded_chunk_bytes": 880546,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 6,
+          "manifests": 1,
+          "manifest_bytes": 308
+        },
+        {
+          "zone": "14",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 93750,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 232680,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 198
+        },
+        {
+          "zone": "14",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 23500,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 64186,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "14",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 950,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 3222,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        },
+        {
+          "zone": "14",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 247,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 1010,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        }
+      ]
+    },
+    {
+      "sample": "dolomites",
+      "chunk_side": 1000,
+      "source": {
+        "requests": 4,
+        "requested_bytes": 7671250
+      },
+      "native_ms": 1855.988145,
+      "overview_ms": 124.175205,
+      "native_ops": {
+        "gets": 7,
+        "puts": 9,
+        "read_bytes": 6384,
+        "written_bytes": 2620906
+      },
+      "overview_ops": {
+        "gets": 10,
+        "puts": 12,
+        "read_bytes": 3542840,
+        "written_bytes": 936307
+      },
+      "cold_read_ms": 6.720374,
+      "warm_read_ms": 12.681686,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 2620352,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 2611003,
+        "written_bytes": 0
+      },
+      "retained_objects": 27,
+      "retained_bytes": 3563815,
+      "levels": [
+        {
+          "zone": "32",
+          "level": "25m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 1000000,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2611003,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "32",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 250000,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 724456,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "32",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 62500,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 191486,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "32",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 2500,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 9097,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "32",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 625,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2918,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        }
+      ]
+    },
+    {
+      "sample": "dolomites",
+      "chunk_side": 250,
+      "source": {
+        "requests": 7,
+        "requested_bytes": 15439252
+      },
+      "native_ms": 3189.735501,
+      "overview_ms": 34.56957,
+      "native_ops": {
+        "gets": 7,
+        "puts": 14,
+        "read_bytes": 6372,
+        "written_bytes": 1017817
+      },
+      "overview_ops": {
+        "gets": 18,
+        "puts": 15,
+        "read_bytes": 1370317,
+        "written_bytes": 365267
+      },
+      "cold_read_ms": 0.756867,
+      "warm_read_ms": 0.475696,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 178291,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 168824,
+        "written_bytes": 0
+      },
+      "retained_objects": 35,
+      "retained_bytes": 1389665,
+      "levels": [
+        {
+          "zone": "32",
+          "level": "25m",
+          "candidate_chunks": 6,
+          "stored_chunks": 6,
+          "valid_cells": 375000,
+          "candidate_raw_bytes": 1500000,
+          "encoded_chunk_bytes": 1007725,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 6,
+          "manifests": 1,
+          "manifest_bytes": 307
+        },
+        {
+          "zone": "32",
+          "level": "50m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 93750,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 278919,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 4,
+          "manifests": 1,
+          "manifest_bytes": 258
+        },
+        {
+          "zone": "32",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 23686,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 73213,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 165
+        },
+        {
+          "zone": "32",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 986,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 3553,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "32",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 247,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 1103,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        }
+      ]
+    },
+    {
+      "sample": "kvalsund-edge",
+      "chunk_side": 1000,
+      "source": {
+        "requests": 17,
+        "requested_bytes": 15337380
+      },
+      "native_ms": 4946.764116,
+      "overview_ms": 331.316941,
+      "native_ops": {
+        "gets": 10,
+        "puts": 17,
+        "read_bytes": 10349,
+        "written_bytes": 3375665
+      },
+      "overview_ops": {
+        "gets": 17,
+        "puts": 20,
+        "read_bytes": 4538966,
+        "written_bytes": 1189361
+      },
+      "cold_read_ms": 4.689687,
+      "warm_read_ms": 4.252173,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 1177241,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 1167055,
+        "written_bytes": 0
+      },
+      "retained_objects": 42,
+      "retained_bytes": 4570570,
+      "levels": [
+        {
+          "zone": "34",
+          "level": "25m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 934426,
+          "candidate_raw_bytes": 8000000,
+          "encoded_chunk_bytes": 2298113,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 196
+        },
+        {
+          "zone": "34",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 233844,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 625033,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "34",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 58578,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 166547,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 166
+        },
+        {
+          "zone": "34",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 2343,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 8977,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "34",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 598,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 3189,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "35",
+          "level": "25m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 399152,
+          "candidate_raw_bytes": 8000000,
+          "encoded_chunk_bytes": 1059094,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 195
+        },
+        {
+          "zone": "35",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 100264,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 289622,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "35",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 25300,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 79074,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "35",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 1012,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 4935,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        },
+        {
+          "zone": "35",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 277,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2146,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 160
+        }
+      ]
+    },
+    {
+      "sample": "kvalsund-edge",
+      "chunk_side": 250,
+      "source": {
+        "requests": 11,
+        "requested_bytes": 9867048
+      },
+      "native_ms": 2862.742606,
+      "overview_ms": 55.597345,
+      "native_ops": {
+        "gets": 10,
+        "puts": 19,
+        "read_bytes": 10332,
+        "written_bytes": 601485
+      },
+      "overview_ops": {
+        "gets": 25,
+        "puts": 26,
+        "read_bytes": 792211,
+        "written_bytes": 212920
+      },
+      "cold_read_ms": 1.377055,
+      "warm_read_ms": 0.805678,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 169004,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 158771,
+        "written_bytes": 0
+      },
+      "retained_objects": 50,
+      "retained_bytes": 819953,
+      "levels": [
+        {
+          "zone": "34",
+          "level": "25m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 108609,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 300278,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 199
+        },
+        {
+          "zone": "34",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 27214,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 80058,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 201
+        },
+        {
+          "zone": "34",
+          "level": "100m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 6948,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 22063,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 200
+        },
+        {
+          "zone": "34",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 295,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 1408,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "34",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 81,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 589,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "35",
+          "level": "25m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 99787,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 282618,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 4,
+          "manifests": 1,
+          "manifest_bytes": 252
+        },
+        {
+          "zone": "35",
+          "level": "50m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 25063,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 76280,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 4,
+          "manifests": 1,
+          "manifest_bytes": 257
+        },
+        {
+          "zone": "35",
+          "level": "100m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 6373,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 20552,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 200
+        },
+        {
+          "zone": "35",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 261,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 1273,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "35",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 76,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 551,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 161
+        }
+      ]
+    },
+    {
+      "sample": "greenland-cap-edge",
+      "chunk_side": 1000,
+      "source": {
+        "requests": 6,
+        "requested_bytes": 1206039
+      },
+      "native_ms": 1475.972542,
+      "overview_ms": 414.509596,
+      "native_ops": {
+        "gets": 10,
+        "puts": 17,
+        "read_bytes": 10361,
+        "written_bytes": 33568
+      },
+      "overview_ops": {
+        "gets": 18,
+        "puts": 21,
+        "read_bytes": 35490,
+        "written_bytes": 25395
+      },
+      "cold_read_ms": 7.426864,
+      "warm_read_ms": 7.145645,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 12408,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 1730,
+        "written_bytes": 0
+      },
+      "retained_objects": 43,
+      "retained_bytes": 64909,
+      "levels": [
+        {
+          "zone": "25",
+          "level": "25m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 541195,
+          "candidate_raw_bytes": 8000000,
+          "encoded_chunk_bytes": 9733,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 201
+        },
+        {
+          "zone": "25",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 135633,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 4979,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 161
+        },
+        {
+          "zone": "25",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 34073,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 2677,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        },
+        {
+          "zone": "25",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 1367,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 824,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 161
+        },
+        {
+          "zone": "25",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 356,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 768,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 161
+        },
+        {
+          "zone": "upsn",
+          "level": "25m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 86313,
+          "candidate_raw_bytes": 8000000,
+          "encoded_chunk_bytes": 4582,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 200
+        },
+        {
+          "zone": "upsn",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 21614,
+          "candidate_raw_bytes": 8000000,
+          "encoded_chunk_bytes": 2917,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 199
+        },
+        {
+          "zone": "upsn",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 5419,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 1375,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        },
+        {
+          "zone": "upsn",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 217,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 787,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "upsn",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 56,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 725,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        }
+      ]
+    },
+    {
+      "sample": "greenland-cap-edge",
+      "chunk_side": 250,
+      "source": {
+        "requests": 9,
+        "requested_bytes": 49072
+      },
+      "native_ms": 1828.481415,
+      "overview_ms": 64.950309,
+      "native_ops": {
+        "gets": 10,
+        "puts": 19,
+        "read_bytes": 10366,
+        "written_bytes": 25411
+      },
+      "overview_ops": {
+        "gets": 17,
+        "puts": 16,
+        "read_bytes": 16381,
+        "written_bytes": 15274
+      },
+      "cold_read_ms": 1.752472,
+      "warm_read_ms": 1.438641,
+      "cold_read_ops": {
+        "gets": 5,
+        "puts": 0,
+        "read_bytes": 10921,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 0,
+        "puts": 0,
+        "read_bytes": 0,
+        "written_bytes": 0
+      },
+      "retained_objects": 40,
+      "retained_bytes": 46628,
+      "levels": [
+        {
+          "zone": "25",
+          "level": "25m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 169390,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 2425,
+          "inline_chunk_bytes": 193,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 408
+        },
+        {
+          "zone": "25",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 42447,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 1115,
+          "inline_chunk_bytes": 450,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 616
+        },
+        {
+          "zone": "25",
+          "level": "100m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 10717,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 739,
+          "inline_chunk_bytes": 739,
+          "native_chunk_objects": 0,
+          "manifests": 1,
+          "manifest_bytes": 847
+        },
+        {
+          "zone": "25",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 440,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 161,
+          "inline_chunk_bytes": 161,
+          "native_chunk_objects": 0,
+          "manifests": 1,
+          "manifest_bytes": 302
+        },
+        {
+          "zone": "25",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 128,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 141,
+          "inline_chunk_bytes": 141,
+          "native_chunk_objects": 0,
+          "manifests": 1,
+          "manifest_bytes": 301
+        },
+        {
+          "zone": "upsn",
+          "level": "25m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 85550,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 3577,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 4,
+          "manifests": 1,
+          "manifest_bytes": 255
+        },
+        {
+          "zone": "upsn",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 21420,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 1482,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 201
+        },
+        {
+          "zone": "upsn",
+          "level": "100m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 5375,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 875,
+          "inline_chunk_bytes": 343,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 550
+        },
+        {
+          "zone": "upsn",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 215,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 226,
+          "inline_chunk_bytes": 226,
+          "native_chunk_objects": 0,
+          "manifests": 1,
+          "manifest_bytes": 385
+        },
+        {
+          "zone": "upsn",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 55,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 164,
+          "inline_chunk_bytes": 164,
+          "native_chunk_objects": 0,
+          "manifests": 1,
+          "manifest_bytes": 318
+        }
+      ]
+    },
+    {
+      "sample": "antarctica",
+      "chunk_side": 1000,
+      "source": {
+        "requests": 3,
+        "requested_bytes": 2919014
+      },
+      "native_ms": 2362.322783,
+      "overview_ms": 156.689236,
+      "native_ops": {
+        "gets": 7,
+        "puts": 9,
+        "read_bytes": 6362,
+        "written_bytes": 900711
+      },
+      "overview_ops": {
+        "gets": 10,
+        "puts": 12,
+        "read_bytes": 1185988,
+        "written_bytes": 298099
+      },
+      "cold_read_ms": 7.120658,
+      "warm_read_ms": 5.587429,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 900151,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 890953,
+        "written_bytes": 0
+      },
+      "retained_objects": 27,
+      "retained_bytes": 1205222,
+      "levels": [
+        {
+          "zone": "upss",
+          "level": "25m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 427599,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 890953,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 166
+        },
+        {
+          "zone": "upss",
+          "level": "50m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 107021,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 226043,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 164
+        },
+        {
+          "zone": "upss",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 26811,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 58696,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "upss",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 1072,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 3495,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "upss",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 275,
+          "candidate_raw_bytes": 4000000,
+          "encoded_chunk_bytes": 1637,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        }
+      ]
+    },
+    {
+      "sample": "antarctica",
+      "chunk_side": 250,
+      "source": {
+        "requests": 5,
+        "requested_bytes": 5842996
+      },
+      "native_ms": 2599.570905,
+      "overview_ms": 29.422933,
+      "native_ops": {
+        "gets": 7,
+        "puts": 12,
+        "read_bytes": 6364,
+        "written_bytes": 453695
+      },
+      "overview_ops": {
+        "gets": 14,
+        "puts": 13,
+        "read_bytes": 593130,
+        "written_bytes": 151305
+      },
+      "cold_read_ms": 1.103379,
+      "warm_read_ms": 0.745225,
+      "cold_read_ops": {
+        "gets": 6,
+        "puts": 0,
+        "read_bytes": 137864,
+        "written_bytes": 0
+      },
+      "warm_read_ops": {
+        "gets": 1,
+        "puts": 0,
+        "read_bytes": 128560,
+        "written_bytes": 0
+      },
+      "retained_objects": 31,
+      "retained_bytes": 611421,
+      "levels": [
+        {
+          "zone": "upss",
+          "level": "25m",
+          "candidate_chunks": 4,
+          "stored_chunks": 4,
+          "valid_cells": 213803,
+          "candidate_raw_bytes": 1000000,
+          "encoded_chunk_bytes": 443785,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 4,
+          "manifests": 1,
+          "manifest_bytes": 260
+        },
+        {
+          "zone": "upss",
+          "level": "50m",
+          "candidate_chunks": 2,
+          "stored_chunks": 2,
+          "valid_cells": 53511,
+          "candidate_raw_bytes": 500000,
+          "encoded_chunk_bytes": 112020,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 2,
+          "manifests": 1,
+          "manifest_bytes": 200
+        },
+        {
+          "zone": "upss",
+          "level": "100m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 13513,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 28858,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "upss",
+          "level": "500m",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 555,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 1572,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 163
+        },
+        {
+          "zone": "upss",
+          "level": "1km",
+          "candidate_chunks": 1,
+          "stored_chunks": 1,
+          "valid_cells": 143,
+          "candidate_raw_bytes": 250000,
+          "encoded_chunk_bytes": 570,
+          "inline_chunk_bytes": 0,
+          "native_chunk_objects": 1,
+          "manifests": 1,
+          "manifest_bytes": 162
+        }
+      ]
+    }
+  ]
+}

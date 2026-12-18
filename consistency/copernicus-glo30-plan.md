@@ -188,6 +188,12 @@ an unmeasured concurrency.
 
 ## Remaining measurements
 
+The [representative local measurements](copernicus-glo30-measurements.md)
+now record actual chunk validity, encoded bytes, inline references, manifest
+sizes, request counts and local timings across five public source regions at
+both storage chunk sizes. Larger contiguous mosaics and staging measurements
+are still required before choosing a global execution budget.
+
 Issue #24 reports 329,210 stored AW3D30 chunks and about $7/month at the
 historical $0.015/GB-month rate. The Copernicus default layout's 335,790 native
 candidate count happens to be close to that reported actual count. To compare
