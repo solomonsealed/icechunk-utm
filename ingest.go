@@ -186,6 +186,24 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 		}
 		todo = append(todo, ingestZonePlan{zone: zone, level: l.native, chunk: u.chunk, windows: windows})
 	}
+	tag := opts.Tag
+	if tag == "" {
+		tag = fmt.Sprintf("ingest/%s/%s", opts.Source, time.Now().UTC().Format(time.DateOnly))
+	}
+	// Older versions could create this tag for an incomplete subset of this
+	// ingest. Refuse that partial tag before writing more zones, so the caller
+	// can resume with a new completion tag without moving the historical one.
+	if tagged, err := db.repo.LookupTag(ctx, tag); err == nil {
+		left, err := db.notDone(ctx, tagged, l.Name, opts.Source, want, reach)
+		if err != nil {
+			return nil, err
+		}
+		if len(left) > 0 && len(left) < len(reach) {
+			return nil, fmt.Errorf("utmdb: tag %s marks an incomplete ingest of %s; specify a new completion tag: %w", tag, opts.Source, icechunk.ErrAlreadyExists)
+		}
+	} else if !errors.Is(err, icechunk.ErrRefNotFound) {
+		return nil, err
+	}
 	slices.Sort(res.Skipped)
 	if opts.Progress != nil {
 		for _, z := range res.Skipped {
@@ -209,10 +227,6 @@ func (db *DB) Ingest(ctx context.Context, p Patch, opts *IngestOptions) (*Ingest
 	}
 	if res.Remaining, err = db.notDone(ctx, tip, l.Name, opts.Source, want, reach); err != nil || res.Remaining != nil {
 		return res, err
-	}
-	tag := opts.Tag
-	if tag == "" {
-		tag = fmt.Sprintf("ingest/%s/%s", opts.Source, time.Now().UTC().Format(time.DateOnly))
 	}
 	err = db.repo.CreateTag(ctx, tag, tip)
 	if errors.Is(err, icechunk.ErrAlreadyExists) {
