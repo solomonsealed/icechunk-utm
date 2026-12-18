@@ -208,10 +208,10 @@ func bounds(interval string) (first, last int64, ok bool) {
 // body errors that may include a URL or credentials.
 func ioError(ctx context.Context, err error) error {
 	switch {
-	case err == nil, err == io.EOF, err == io.ErrUnexpectedEOF:
-		return err
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case err == nil, err == io.EOF, err == io.ErrUnexpectedEOF:
+		return err
 	case errors.Is(err, context.Canceled):
 		return context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
@@ -228,6 +228,9 @@ type rangeBody struct {
 }
 
 func (b *rangeBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := b.Reader.Read(p)
 	return n, ioError(b.ctx, err)
 }

@@ -380,6 +380,41 @@ func TestCancellation(t *testing.T) {
 	}
 }
 
+type cancelEOFReader struct{ cancel context.CancelFunc }
+
+func (r cancelEOFReader) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, io.EOF
+}
+
+func TestCanceledRangeEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// A transport may finish its partial body with an ordinary EOF when
+	// cancellation closes the server's connection. Preserve cancellation
+	// rather than letting httpstore treat the empty body as a short range.
+	body := &rangeBody{ctx: ctx, Reader: bytes.NewReader(nil)}
+	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled EOF = %v, want context.Canceled", err)
+	}
+	during, stopRead := context.WithCancel(t.Context())
+	defer stopRead()
+	body = &rangeBody{ctx: during, Reader: cancelEOFReader{cancel: stopRead}}
+	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EOF during cancellation = %v, want context.Canceled", err)
+	}
+	deadline, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	body = &rangeBody{ctx: deadline, Reader: bytes.NewReader(nil)}
+	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired EOF = %v, want context.DeadlineExceeded", err)
+	}
+	body = &rangeBody{ctx: t.Context(), Reader: bytes.NewReader(nil)}
+	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("ordinary EOF = %v, want io.EOF", err)
+	}
+}
+
 // TestPublicCopernicusPinned exercises the actual tile recorded in the public
 // inventory and a small part of the recorded GDAL result. The test transport
 // enforces a total requested-byte ceiling and a finite request count.
