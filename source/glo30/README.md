@@ -33,7 +33,9 @@ intersection, removes duplicates and returns tile keys in catalog order.
 UPS candidates are further refined against the latitude and longitude
 bounds of the projected rectangle. Its corners and closest point to the
 pole give the latitude extremes, and the corner azimuths give the circular
-longitude extent. A window touching the pole can select the full ring.
+longitude extent. A window surrounding the pole can select the full ring;
+a chunk touching it at an edge or corner needs only the corresponding
+hemisphere or quadrant and its sampling halo.
 
 `WithWindow(ctx, window, visit)` opens just the selected objects and calls
 `visit` with their `TileRaster` values. The visitor uses the rasters for that
@@ -49,7 +51,7 @@ key longitude and key latitude plus one degree, and the final centres one
 native spacing short of the east and south limits. The source frame is WGS
 84 with EGM2008 heights. [Public COG product description](https://copernicus-dem-30m.s3.amazonaws.com/readme.html)
 
-The default working-set limits are 512 selected tiles per chunk, two
+The default working-set limits are 512 selected tiles per sampling piece, two
 simultaneous window leases, 32 cached raster metadata entries and eight
 in-flight HTTP range requests including response bodies. A 30-second
 per-request timeout applies unless the caller supplies one. The context
@@ -59,8 +61,20 @@ leased rasters available for the active window. Retain a single router
 for a job to share those limits. A lease holds at most the selected tile
 metadata references, and reads of their pixels continue through the bounded
 COG implementation. The caller should supply the overall job deadline and
-transfer budget. The window visitor is the integration point for the mixed-
-latitude sampling and transaction driver of issue #24.
+transfer budget.
+
+The router implements `utmdb.Source` and can be supplied directly to
+`DB.Ingest` with a catalog-specific ingest lock. `Fill` delegates the
+identity-pinned tiles to the mixed-latitude native-post sampler, preserving
+cross-band interpolation and validity masks. A polar chunk with more than
+16 candidate tiles subdivides before sampling. Windows that exceed the
+configured tile limit or the sampler's decoded-block limit also split
+into smaller destination pieces, and the sampler retains the same per-cell
+resolution and halo. Pieces are sampled serially within a chunk, and scratch
+arrays are limited to the active lease. If a single cell itself exceeds a
+configured limit, it returns an error. A bounded catalog sample can wrap
+the router's `CoverageAt` to intersect the covered footprints with the
+chosen scope, keeping the full router for `Fill` and its source halo.
 
 ## Verification
 
@@ -70,6 +84,34 @@ opens, missing/changed expected objects, request and window slot limits,
 cancellation, and retry. Geometry tests cover the UTM strip and latitude
 bands, both sides of the antimeridian and the polar caps, independent
 sampling of projected polar footprints, and a full ring of 360 polar tiles.
+
+The local mixed-band ingest test serves actual-shaped synthetic COGs at the
+80° S seam (five-arcsecond and three-arcsecond longitude spacing). It clips
+coverage to a small named box, commits zone 31, interrupts the UPS South zone,
+reopens the repository, refuses a changed expected object, resumes only the
+unfinished zone and confirms an idempotent rerun. At the pinned ingest tag,
+144 cells per zone match the analytic reference plane with maximum absolute
+differences of 0.000012 m and 0.000013 m, respectively. The test used 38 local
+range GETs requesting 180,072 bytes. It also verifies that a tile-cap split
+across separated tiles retains the same cell values and masks as an unsplit
+read.
+
+An opt-in full-size local check serves 92 synthetic south-pole tiles (3600
+rows, 360 columns, 1024-pixel blocks) from a catalog covering all 360
+longitudes. One 1000 by 1000 native chunk with a corner at the pole fills
+all 1,000,000 cells with the expected constant value. Individual samples at
+the pole corner and farther into the quadrant match a direct native sampler
+exactly. This proof exercises the default catalog tile cap, polar angular
+refinement and decoded-block-safe subdivision. A run on the merged main
+sampled the full chunk in approximately two minutes, with 6,555 local
+range GETs requesting 78,965,031 bytes. These counts describe the constant
+compressed test fixtures, and production transfer and performance depend
+on the actual source data. Reproduce it with:
+
+```sh
+GOWORK=off UTM_GLO30_POLAR_TEST=1 \
+  go test ./source/glo30 -run '^TestPolarNativeChunk$' -count=1 -v -timeout 15m
+```
 
 On Linux with Go 1.26.12, the recorded inventory SHA-256
 `60b9f981e63c88a2201b9ecacd8410d7eed5dc349886cea8a483fdd4335e0942` produced
@@ -85,7 +127,7 @@ N80 E012 and S90 E000. Each interior window selected one tile and matched
 its documented 3600 rows and corresponding width of 3600, 2400, 1800, 1200,
 720 or 360 columns. The test then read 256 cells at 25 m on the N70 E023
 GDAL reference window in zone 35. All cells had the recorded validity, and
-the maximum elevation difference was 0.007264 m. The entire live run made
+the routed sampler's maximum elevation difference was 0.000004 m. The entire live run made
 nine range GETs requesting 635,834 bytes. The test caps total requested
 ranges at 4 MiB and 64 GETs and reads only the public unsigned source.
 

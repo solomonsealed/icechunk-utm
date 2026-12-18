@@ -25,7 +25,7 @@ type Options struct {
 	// Client supplies a transport and per-request timeout. A zero timeout
 	// takes 30 seconds. Nil uses http.DefaultClient's transport and timeout.
 	Client *http.Client
-	// MaxTilesPerWindow caps the tile references needed by one output chunk.
+	// MaxTilesPerWindow caps the tile references in one sampling piece.
 	// The default of 512 allows a polar chunk to intersect a whole ring of
 	// up to 360 one-degree longitude tiles.
 	MaxTilesPerWindow int

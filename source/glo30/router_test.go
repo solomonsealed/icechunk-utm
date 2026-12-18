@@ -43,6 +43,20 @@ func (p tilePixels) Read(_ context.Context, _ int, w geotiff.Window) (*zarr.NDAr
 
 func realFixture(t *testing.T, record glo30catalog.Tile) ([]byte, glo30catalog.Tile) {
 	t.Helper()
+	return writeFixture(t, record, tilePixels{base: float32(*record.Lon + 100)})
+}
+
+func writeFixture(t *testing.T, record glo30catalog.Tile, pixels cog.Source) ([]byte, glo30catalog.Tile) {
+	t.Helper()
+	data, record := writeFixtureBlock(t, record, pixels, 128)
+	if len(data) < 16<<10 {
+		t.Fatalf("COG should exceed the initial metadata read, got %d bytes", len(data))
+	}
+	return data, record
+}
+
+func writeFixtureBlock(t *testing.T, record glo30catalog.Tile, pixels cog.Source, blockSize int) ([]byte, glo30catalog.Tile) {
+	t.Helper()
 	tile := Tile{Lat: *record.Lat, Lon: *record.Lon}
 	p := filepath.Join(t.TempDir(), "tile.tif")
 	f, err := os.Create(p)
@@ -51,21 +65,18 @@ func realFixture(t *testing.T, record glo30catalog.Tile) ([]byte, glo30catalog.T
 	}
 	dx, dy := 1/float64(tile.columns()), 1.0/3600
 	spec := cog.Spec{
-		Width: tile.columns(), Height: 3600, Bands: 1, BlockSize: 128, DataType: "float32",
+		Width: tile.columns(), Height: 3600, Bands: 1, BlockSize: blockSize, DataType: "float32",
 		EPSG: 4326, PixelIsPoint: true, Compress: cog.Deflate, NoData: math.NaN(),
 		Transform: [6]float64{float64(tile.Lon) - dx/2, dx, 0, float64(tile.Lat+1) + dy/2, 0, -dy},
 		Overviews: cog.Overviews{Mode: cog.OverviewsNone}, Concurrency: 2,
 	}
-	writeErr := cog.Write(t.Context(), cog.NewFileOutput(f), spec, tilePixels{base: float32(tile.Lon + 100)})
+	writeErr := cog.Write(t.Context(), cog.NewFileOutput(f), spec, pixels)
 	if closeErr := f.Close(); writeErr != nil || closeErr != nil {
 		t.Fatalf("fixture write %v, close %v", writeErr, closeErr)
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(data) < 16<<10 {
-		t.Fatalf("COG should exceed the initial metadata read, got %d bytes", len(data))
 	}
 	record.Size = uint64(len(data))
 	return data, record
@@ -250,5 +261,41 @@ func TestLazyRouter(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) || gets.Load() != waitingGets {
 		t.Fatalf("waiting lease did not cancel cleanly: %v, requests %d", err, gets.Load()-waitingGets)
+	}
+
+	// A narrow native window spanning two separated tiles can be filled
+	// with a one-tile cap by splitting it. Neither tile's interpolation
+	// footprint intersects the other, so no individual cell needs both.
+	w := windowAt(t, space.UPSSouth, 1.5, -85.5, 1000)
+	w.Row += 499
+	w.Rows = 2
+	if tiles, err := r.Tiles(w); err != nil || len(tiles) != 2 {
+		t.Fatalf("expected a window spanning two separated tiles: %d, %v", len(tiles), err)
+	}
+	tight := *opts
+	tight.MaxTilesPerWindow = 1
+	splitRouter, err := NewRouter(t.Context(), c, &tight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, mask := make([]float64, w.Len()), make([]bool, w.Len())
+	want, wantMask := make([]float64, w.Len()), make([]bool, w.Len())
+	if err := r.Fill(t.Context(), w, want, wantMask); err != nil {
+		t.Fatal(err)
+	}
+	if err := splitRouter.Fill(t.Context(), w, value, mask); err != nil {
+		t.Fatal(err)
+	}
+	var populated int
+	for i := range value {
+		if mask[i] != wantMask[i] || mask[i] && value[i] != want[i] {
+			t.Fatalf("tile-cap subdivision changed cell %d: %g/%t, %g/%t", i, value[i], mask[i], want[i], wantMask[i])
+		}
+		if mask[i] {
+			populated++
+		}
+	}
+	if populated == 0 || populated == len(value) {
+		t.Fatal("test window should contain both data and missing coverage")
 	}
 }
