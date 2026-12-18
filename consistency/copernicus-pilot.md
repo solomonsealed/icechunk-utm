@@ -219,3 +219,8 @@ overview rebuilds and staging retention. The observed reader range is
 a small warm-runtime sample. Scaling ingest time also needs measured
 sustained bandwidth, concurrent-zone contention and larger source reads.
 A global backfill and data release remain separate decisions.
+
+The [public GLO-30 candidate capacity plan](copernicus-glo30-plan.md)
+now records an inventory hash, nominal per-zone native and overview
+chunk counts, two spatial layouts, and storage and request scenarios.
+Representative occupancy and compression measurements remain outstanding.
