@@ -83,8 +83,9 @@ func (z *zoneIDs) UnmarshalJSON(data []byte) error {
 
 type ingestPlan struct {
 	Version        string         `json:"version"`
-	ManifestSHA256 string         `json:"manifest_sha256"`
-	Manifest       localManifest  `json:"manifest"`
+	ManifestSHA256 string         `json:"manifest_sha256,omitempty"`
+	Manifest       *localManifest `json:"manifest,omitempty"`
+	Catalog        *catalogPlan   `json:"catalog,omitempty"`
 	Limits         limits         `json:"limits"`
 	Layer          string         `json:"layer"`
 	DataType       string         `json:"data_type"`
@@ -170,47 +171,72 @@ func openSource(ctx context.Context, dir string, m localManifest, caps limits) (
 	return source.OpenLocalCOGMosaic(ctx, dir, m.Tiles, caps.InputBytes)
 }
 
-// buildPlan uses the same planner as DB.Ingest. The source is already
+func buildPlan(ctx context.Context, src utmdb.Source, m localManifest, manifestHash string, caps limits) (*ingestPlan, error) {
+	if !validDigest(manifestHash) {
+		return nil, fmt.Errorf("source must have a locked manifest")
+	}
+	p := ingestPlan{
+		Version: planVersion, ManifestSHA256: manifestHash, Manifest: &m, Limits: caps,
+		Validity: "numeric nodata and NaN are invalid; shared valid posts agree",
+	}
+	for _, asset := range m.Tiles {
+		if asset.Size <= 0 || asset.Size > caps.InputBytes-p.InputBytes {
+			return nil, fmt.Errorf("locked assets exceed input-byte cap")
+		}
+		p.InputBytes += asset.Size
+	}
+	return planCoverage(ctx, src, p)
+}
+
+func (p *ingestPlan) chunkCells() uint64 {
+	if p.Catalog != nil {
+		return p.Catalog.ChunkCells
+	}
+	return p.Manifest.ChunkCells
+}
+
+// planCoverage uses the same planner as DB.Ingest. The source is already
 // verified and in the layer's frame. Each native candidate can dirty at
 // most one chunk per overview level, which bounds the additional work.
-func buildPlan(ctx context.Context, src utmdb.Source, m localManifest, manifestHash string, caps limits) (*ingestPlan, error) {
-	if err := caps.validate(); err != nil {
+func planCoverage(ctx context.Context, src utmdb.Source, p ingestPlan) (*ingestPlan, error) {
+	if err := p.Limits.validate(); err != nil {
 		return nil, err
 	}
-	if !validDigest(manifestHash) || src.Frame() != (space.Frame{Horizontal: space.WGS84, Vertical: "EGM2008"}) {
-		return nil, fmt.Errorf("source must have a locked manifest and WGS 84 / EGM2008 frame")
+	if src.Frame() != (space.Frame{Horizontal: space.WGS84, Vertical: "EGM2008"}) {
+		return nil, fmt.Errorf("source must use the WGS 84 / EGM2008 frame")
 	}
-	windows, count, err := utmdb.SourceWindows(ctx, src, space.M25, m.ChunkCells)
+	windows, count, err := utmdb.SourceWindows(ctx, src, space.M25, p.chunkCells())
 	if err != nil {
 		return nil, err
 	}
 	levels := space.M25.Overviews()
-	if count <= 0 || count > caps.Chunks/(1+len(levels)) {
-		return nil, fmt.Errorf("candidate work exceeds cap of %d native and overview chunks (native %d, %d overview levels), or has no coverage", caps.Chunks, count, len(levels))
+	if count <= 0 || count > p.Limits.Chunks/(1+len(levels)) {
+		return nil, fmt.Errorf("candidate work exceeds cap of %d native and overview chunks (native %d, %d overview levels), or has no coverage", p.Limits.Chunks, count, len(levels))
 	}
-	plan := &ingestPlan{
-		Version: planVersion, ManifestSHA256: manifestHash, Manifest: m, Limits: caps,
-		Layer: layerName, DataType: "float32", Units: "m", Fill: "NaN", Aggregate: "mean",
-		Validity:   "numeric nodata and NaN are invalid; shared valid posts agree",
-		Compressor: "blosc/zstd/5/shuffle", Frame: src.Frame(), GridVersion: space.GridVersion,
-		GridFrame: space.FrameName, GridEpoch: space.Epoch, OverlapM: space.OverlapM,
-		Windows: windows, NativeChunks: count, OverviewBound: count * len(levels),
-	}
+	p.Layer, p.DataType, p.Units, p.Fill, p.Aggregate = layerName, "float32", "m", "NaN", "mean"
+	p.Compressor, p.Frame, p.GridVersion = "blosc/zstd/5/shuffle", src.Frame(), space.GridVersion
+	p.GridFrame, p.GridEpoch, p.OverlapM = space.FrameName, space.Epoch, space.OverlapM
+	p.Windows, p.NativeChunks, p.OverviewBound = windows, count, count*len(levels)
 	for _, level := range levels {
-		plan.Overviews = append(plan.Overviews, level.String())
+		p.Overviews = append(p.Overviews, level.String())
 	}
 	for _, z := range space.Zones() {
 		if slices.ContainsFunc(windows, func(w space.Window) bool { return w.Zone == z }) {
-			plan.Zones = append(plan.Zones, z)
+			p.Zones = append(p.Zones, z)
 		}
 	}
-	for _, asset := range m.Tiles {
-		if asset.Size <= 0 || asset.Size > caps.InputBytes-plan.InputBytes {
-			return nil, fmt.Errorf("locked assets exceed input-byte cap")
-		}
-		plan.InputBytes += asset.Size
+	return &p, nil
+}
+
+func replan(ctx context.Context, src utmdb.Source, p *ingestPlan) (*ingestPlan, error) {
+	switch {
+	case p.Version == planVersion && p.Manifest != nil && p.Catalog == nil:
+		return buildPlan(ctx, src, *p.Manifest, p.ManifestSHA256, p.Limits)
+	case p.Version == catalogPlanVersion && p.Catalog != nil && p.Manifest == nil:
+		return buildCatalogPlan(ctx, src, *p.Catalog, p.Limits)
+	default:
+		return nil, fmt.Errorf("unsupported ingest plan source")
 	}
-	return plan, nil
 }
 
 // exactPlan compares the approved settings with a fresh source-derived plan.
