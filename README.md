@@ -107,6 +107,7 @@ command's flags.
 | `export` | A window of one zone and its overviews as a Cloud Optimized GeoTIFF, through geotiff-go's `cog.Write`, for GDAL without the Zarr conventions and other GIS software |
 | `consistency` | Checks against PROJ, GDAL and the Python stack: [results](consistency/README.md) |
 | `cmd/icechunk-utm` | The CLI: `init`, `layer add`, `update`, `overviews`, `read`, `export`, `locate` and `log` |
+| [`cmd/glo30-ingest`](cmd/glo30-ingest/README.md) | Plan and resume a bounded local, SHA-locked GLO-30 DEM ingest with native and overview tags |
 | `worker` | The update service: a Cloudflare Worker that applies jobs from a queue, one commit each, on staging so far: [setup and cases](worker/README.md) |
 
 Overview reductions (`Mean`, `Mode`, and `Sum`) come from
