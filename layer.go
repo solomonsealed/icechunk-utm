@@ -169,6 +169,9 @@ func loadLayer(s *icechunk.Session, name string) (*layerInfo, error) {
 	if l.native, err = space.ParseLevel(l.Native); err != nil {
 		return nil, fmt.Errorf("utmdb: layer %q: %w", name, err)
 	}
+	if err := validateDims(l.Dims); err != nil {
+		return nil, fmt.Errorf("utmdb: layer %q: %w", name, err)
+	}
 	l.zones = space.Zones()
 	if l.Zones != nil {
 		if len(l.Zones) == 0 {
@@ -179,6 +182,9 @@ func loadLayer(s *icechunk.Session, name string) (*layerInfo, error) {
 			z, err := space.ParseZone(id)
 			if err != nil {
 				return nil, fmt.Errorf("utmdb: layer %q: %w", name, err)
+			}
+			if slices.Contains(l.zones, z) {
+				return nil, fmt.Errorf("utmdb: layer %q: %w: duplicate zone %s", name, ErrInvalidLayer, z)
 			}
 			l.zones = append(l.zones, z)
 		}
@@ -201,10 +207,24 @@ func (l *Layer) validate() error {
 	if l.Zones != nil && len(l.Zones) == 0 {
 		return fmt.Errorf("%w: %q lists no zones: a nil list means every zone", ErrInvalidLayer, l.Name)
 	}
-	for _, d := range l.Dims {
+	for i, z := range l.Zones {
+		if slices.Contains(l.Zones[:i], z) {
+			return fmt.Errorf("%w: duplicate zone %s", ErrInvalidLayer, z)
+		}
+	}
+	return validateDims(l.Dims)
+}
+
+func validateDims(dims []Dim) error {
+	names := make(map[string]bool, len(dims))
+	for _, d := range dims {
 		if d.Name == "" || d.Name == "y" || d.Name == "x" || d.Size == 0 || d.Chunk > d.Size {
 			return fmt.Errorf("%w: dimension %+v", ErrInvalidLayer, d)
 		}
+		if names[d.Name] {
+			return fmt.Errorf("%w: duplicate dimension %q", ErrInvalidLayer, d.Name)
+		}
+		names[d.Name] = true
 	}
 	return nil
 }
