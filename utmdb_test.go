@@ -1102,6 +1102,50 @@ func TestEmptyZoneList(t *testing.T) {
 	}
 }
 
+func TestDuplicateLayerDimensionsAndZones(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		zones []space.Zone
+		dims  []Dim
+	}{
+		{"zones", []space.Zone{33, 33}, nil},
+		{"dimensions", []space.Zone{33}, []Dim{{Name: "time", Size: 2}, {Name: "time", Size: 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newDB(t)
+			before := commits(t, db)
+			l := Layer{Name: "duplicate", DataType: "float32", Native: space.KM1, Zones: tc.zones, Dims: tc.dims}
+			if err := db.CreateLayer(ctx, l); !errors.Is(err, ErrInvalidLayer) {
+				t.Fatalf("CreateLayer: %v, want ErrInvalidLayer", err)
+			}
+			if got := commits(t, db); got != before {
+				t.Errorf("the refused layer made %d commits", got-before)
+			}
+			// The same malformed metadata can already exist in a repository.
+			s, err := db.repo.WritableSession(ctx, db.Branch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := map[string]any{
+				"name": l.Name, "native": "1km", "spatial_chunk": 1000,
+				"variables": []any{map[string]any{"name": l.Name, "data_type": "float32", "aggregate": "mean"}},
+				"dims":      tc.dims,
+			}
+			var zoneIDs []string
+			for _, z := range tc.zones {
+				zoneIDs = append(zoneIDs, z.String())
+			}
+			info["zones"] = zoneIDs
+			if err := s.CreateGroup(ctx, "/layers/"+l.Name, map[string]any{layerAttr: info}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadLayer(s, l.Name); !errors.Is(err, ErrInvalidLayer) {
+				t.Errorf("loadLayer: %v, want ErrInvalidLayer", err)
+			}
+		})
+	}
+}
+
 // A layer over time: a patch fills one time step and leaves the others alone.
 func TestLeadingDimension(t *testing.T) {
 	for _, chunk := range []uint64{1, 2} {
