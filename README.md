@@ -243,9 +243,10 @@ object by object, unchanged, so snapshot ids, branches and tags survive.
    aren't staging's: change them on the target, before staging is copied from it or
    after a promotion, never in staging. The target takes staging's operations log,
    which continues its own.
-2. It copies the chunks, manifests, transaction logs and snapshots the target lacks,
-   in that order, so a snapshot reaches the target only after what it refers to. Then
-   it copies the `overwritten/` copies of `repo`, which hold the operations log.
+2. It copies the ingest locks, chunks, manifests, transaction logs and snapshots the
+   target lacks, in that order, so a snapshot reaches the target only after what it
+   refers to, including the locks its zones' `utm:ingest` states name. Then it
+   copies the `overwritten/` copies of `repo`, which hold the operations log.
 3. It replaces the target's `repo` last, with a conditional write, after keeping a
    copy of it in `overwritten/`. Until then, readers see the target as it was. If the
    target gained history of its own meanwhile, the promotion is refused, so a commit
@@ -253,7 +254,9 @@ object by object, unchanged, so snapshot ids, branches and tags survive.
 4. The copied objects are immutable. A retry transfers only the keys the target
    still lacks.
 
-Everything under staging's prefixes is copied, including unreachable objects.
+Everything under staging's prefixes is copied, including unreachable objects. Under
+`sources/`, only the locks at `sources/<source>/<hash>.lock.json` are copied, and
+nothing else at staging's root is, such as a local storage's `.icechunk-go.lock`.
 
 ### Promotion runbook
 
