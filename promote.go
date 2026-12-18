@@ -38,7 +38,7 @@ type Promotion struct {
 	// already, from an earlier promotion or one that was interrupted.
 	Copied, Present int
 	// AlreadyPromoted reports that the target's repo object already was
-	// staging's, so nothing was copied.
+	// staging's. Missing ingest locks may still have been copied.
 	AlreadyPromoted bool
 }
 
@@ -116,15 +116,16 @@ func Promote(ctx context.Context, target, staging storage.Storage, opts *Promote
 	if err != nil {
 		return nil, err
 	}
-	if old != nil && bytes.Equal(old, repo) {
-		return &Promotion{AlreadyPromoted: true}, nil
-	}
-	if err := promotable(ctx, old, src); err != nil {
+	res := &Promotion{AlreadyPromoted: old != nil && bytes.Equal(old, repo)}
+	prefixes := promoted
+	if res.AlreadyPromoted {
+		// Targets promoted by older versions might already have the repo object
+		// and its snapshots but lack the source locks those snapshots refer to.
+		prefixes = []string{sourcesPrefix}
+	} else if err := promotable(ctx, old, src); err != nil {
 		return nil, err
 	}
-
-	res := &Promotion{}
-	for _, prefix := range promoted {
+	for _, prefix := range prefixes {
 		have, err := tl.List(ctx, prefix)
 		if err != nil {
 			return nil, err
@@ -152,6 +153,9 @@ func Promote(ctx context.Context, target, staging storage.Storage, opts *Promote
 			return nil, err
 		}
 		res.Copied += len(todo)
+	}
+	if res.AlreadyPromoted {
+		return res, nil
 	}
 
 	for try := 1; ; try++ {

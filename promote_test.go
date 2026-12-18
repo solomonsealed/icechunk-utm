@@ -249,6 +249,25 @@ func TestPromoteAfterIngest(t *testing.T) {
 	if _, err := mem.Get(ctx, ".icechunk-go.lock", nil); !errors.Is(err, storage.ErrNotFound) {
 		t.Errorf("the root's write lock was promoted: %v", err)
 	}
+	// Simulate a target promoted before locks were included. Repeating the
+	// promotion must backfill its missing lock without changing its repo object.
+	repoBefore, err := mem.Get(ctx, repoKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := Promote(ctx, target, staging, nil)
+	if err != nil || !repaired.AlreadyPromoted || repaired.Copied != 1 {
+		t.Fatalf("repair: %+v, %v", repaired, err)
+	}
+	if stored, err := mem.Get(ctx, key, nil); err != nil || !bytes.Equal(stored, lock) {
+		t.Errorf("repaired lock: %q, %v", stored, err)
+	}
+	if after, err := mem.Get(ctx, repoKey, nil); err != nil || !bytes.Equal(after, repoBefore) {
+		t.Error("repair changed the target's repo object")
+	}
 
 	tdb, err := Open(ctx, mem, nil)
 	if err != nil {
