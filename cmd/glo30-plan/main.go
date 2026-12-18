@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/solomonsealed/icechunk-utm/internal/glo30catalog"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
 
@@ -55,12 +56,12 @@ func run(args []string, out, stderr io.Writer) error {
 		return err
 	}
 	defer f.Close()
-	c, err := readCatalog(f)
+	c, err := glo30catalog.Read(f)
 	if err != nil {
 		return err
 	}
-	if *wanted != "" && !strings.EqualFold(c.sha, *wanted) {
-		return fmt.Errorf("catalog SHA-256 %s, want %s", c.sha, *wanted)
+	if *wanted != "" && !strings.EqualFold(c.SHA256, *wanted) {
+		return fmt.Errorf("catalog SHA-256 %s, want %s", c.SHA256, *wanted)
 	}
 	r, err := estimate(c, sizes)
 	if err != nil {

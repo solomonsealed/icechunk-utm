@@ -1,4 +1,5 @@
-package main
+// Package glo30catalog reads the locked metadata inventory used by the GLO-30 planner and remote tile router.
+package glo30catalog
 
 import (
 	"bufio"
@@ -16,13 +17,13 @@ import (
 	"github.com/solomonsealed/icechunk-utm/space"
 )
 
-const catalogBucket = "copernicus-dem-30m"
+const Bucket = "copernicus-dem-30m"
 
 // The public GLO-30 bucket contains one COG per one-degree tile. The key
 // encodes the nominal southwest corner, with signed degrees.
 var tileStem = regexp.MustCompile(`^Copernicus_DSM_COG_10_([NS])([0-9]{2})_00_([EW])([0-9]{3})_00_DEM$`)
 
-type tile struct {
+type Tile struct {
 	Key      string `json:"key"`
 	Size     uint64 `json:"size"`
 	ETag     string `json:"etag"`
@@ -31,7 +32,7 @@ type tile struct {
 	Lon      *int   `json:"lon"`
 }
 
-func (t tile) box() space.Box {
+func (t Tile) Box() space.Box {
 	lat, lon := float64(*t.Lat), float64(*t.Lon)
 	return space.Box{West: lon, South: lat, East: lon + 1, North: lat + 1}
 }
@@ -64,26 +65,35 @@ func tileCoords(key string) (lat, lon int, err error) {
 	return lat, lon, nil
 }
 
+// The catalog must identify one strong HTTP entity tag. Bare wildcard,
+// weak, missing, or control-character-containing values cannot pin an object.
 func validETag(tag string) bool {
-	if strings.HasPrefix(tag, "\"") {
-		if len(tag) < 2 || !strings.HasSuffix(tag, "\"") {
+	if len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
+		tag = tag[1 : len(tag)-1]
+	} else if tag == "*" {
+		return false
+	}
+	if tag == "" {
+		return false
+	}
+	for i := range len(tag) {
+		if tag[i] <= ' ' || tag[i] == '"' || tag[i] == 0x7f {
 			return false
 		}
-		tag = tag[1 : len(tag)-1]
 	}
-	return tag != "" && !strings.ContainsAny(tag, " \t\r\n\"")
+	return true
 }
 
-type catalog struct {
-	tiles []tile
-	bytes uint64
-	sha   string
+type Catalog struct {
+	Tiles  []Tile
+	Bytes  uint64
+	SHA256 string
 }
 
-// readCatalog hashes the exact manifest bytes and requires a unique,
+// Read hashes the exact manifest bytes and requires a unique,
 // key-sorted inventory. ETags are opaque object identifiers, not MD5 promises.
-func readCatalog(r io.Reader) (catalog, error) {
-	var out catalog
+func Read(r io.Reader) (Catalog, error) {
+	var out Catalog
 	hash := sha256.New()
 	scanner := bufio.NewScanner(io.TeeReader(r, hash))
 	scanner.Buffer(make([]byte, 4096), 1<<20)
@@ -91,39 +101,39 @@ func readCatalog(r io.Reader) (catalog, error) {
 	for line := 1; scanner.Scan(); line++ {
 		dec := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
 		dec.DisallowUnknownFields()
-		var t tile
+		var t Tile
 		if err := dec.Decode(&t); err != nil {
-			return catalog{}, fmt.Errorf("catalog line %d: %w", line, err)
+			return Catalog{}, fmt.Errorf("catalog line %d: %w", line, err)
 		}
 		if err := dec.Decode(new(any)); err != io.EOF {
-			return catalog{}, fmt.Errorf("catalog line %d: trailing JSON", line)
+			return Catalog{}, fmt.Errorf("catalog line %d: trailing JSON", line)
 		}
 		lat, lon, err := tileCoords(t.Key)
 		if err != nil {
-			return catalog{}, fmt.Errorf("catalog line %d: %w", line, err)
+			return Catalog{}, fmt.Errorf("catalog line %d: %w", line, err)
 		}
 		if t.Lat == nil || t.Lon == nil || *t.Lat != lat || *t.Lon != lon {
-			return catalog{}, fmt.Errorf("catalog line %d: coordinates disagree with %q", line, t.Key)
+			return Catalog{}, fmt.Errorf("catalog line %d: coordinates disagree with %q", line, t.Key)
 		}
 		if t.Key <= previous {
-			return catalog{}, fmt.Errorf("catalog line %d: duplicate or unsorted key %q", line, t.Key)
+			return Catalog{}, fmt.Errorf("catalog line %d: duplicate or unsorted key %q", line, t.Key)
 		}
-		if t.Size == 0 || t.Size > math.MaxUint64-out.bytes || !validETag(t.ETag) {
-			return catalog{}, fmt.Errorf("catalog line %d: missing or invalid object metadata", line)
+		if t.Size == 0 || t.Size > math.MaxInt64 || t.Size > math.MaxUint64-out.Bytes || !validETag(t.ETag) {
+			return Catalog{}, fmt.Errorf("catalog line %d: missing or invalid object metadata", line)
 		}
 		if _, err := time.Parse(time.RFC3339Nano, t.Modified); err != nil {
-			return catalog{}, fmt.Errorf("catalog line %d: invalid modification time: %w", line, err)
+			return Catalog{}, fmt.Errorf("catalog line %d: invalid modification time: %w", line, err)
 		}
-		out.tiles = append(out.tiles, t)
-		out.bytes += t.Size
+		out.Tiles = append(out.Tiles, t)
+		out.Bytes += t.Size
 		previous = t.Key
 	}
 	if err := scanner.Err(); err != nil {
-		return catalog{}, err
+		return Catalog{}, err
 	}
-	if len(out.tiles) == 0 {
-		return catalog{}, fmt.Errorf("catalog is empty")
+	if len(out.Tiles) == 0 {
+		return Catalog{}, fmt.Errorf("catalog is empty")
 	}
-	out.sha = fmt.Sprintf("%x", hash.Sum(nil))
+	out.SHA256 = fmt.Sprintf("%x", hash.Sum(nil))
 	return out, nil
 }

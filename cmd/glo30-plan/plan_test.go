@@ -13,10 +13,11 @@ import (
 	"testing"
 
 	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/internal/glo30catalog"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
 
-func fixtureTile(lat, lon int) tile {
+func fixtureTile(lat, lon int) glo30catalog.Tile {
 	ns, ew := "N", "E"
 	if lat < 0 {
 		ns = "S"
@@ -25,10 +26,10 @@ func fixtureTile(lat, lon int) tile {
 		ew = "W"
 	}
 	stem := fmt.Sprintf("Copernicus_DSM_COG_10_%s%02d_00_%s%03d_00_DEM", ns, max(lat, -lat), ew, max(lon, -lon))
-	return tile{Key: stem + "/" + stem + ".tif", Size: 12345, ETag: `"opaque-etag"`, Modified: "2021-04-21T14:06:51.000Z", Lat: &lat, Lon: &lon}
+	return glo30catalog.Tile{Key: stem + "/" + stem + ".tif", Size: 12345, ETag: `"opaque-etag"`, Modified: "2021-04-21T14:06:51.000Z", Lat: &lat, Lon: &lon}
 }
 
-func catalogJSON(t *testing.T, tiles ...tile) string {
+func catalogJSON(t *testing.T, tiles ...glo30catalog.Tile) string {
 	t.Helper()
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -43,11 +44,11 @@ func catalogJSON(t *testing.T, tiles ...tile) string {
 func TestCatalog(t *testing.T) {
 	a, b := fixtureTile(0, 0), fixtureTile(0, 1)
 	raw := catalogJSON(t, a, b)
-	c, err := readCatalog(strings.NewReader(raw))
+	c, err := glo30catalog.Read(strings.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.tiles) != 2 || c.bytes != 24690 || c.sha != fmt.Sprintf("%x", sha256.Sum256([]byte(raw))) {
+	if len(c.Tiles) != 2 || c.Bytes != 24690 || c.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(raw))) {
 		t.Fatalf("wrong catalog summary %+v", c)
 	}
 	t.Run("refusals", func(t *testing.T) {
@@ -67,23 +68,32 @@ func TestCatalog(t *testing.T) {
 		bad = a
 		bad.ETag = `""`
 		badTag := catalogJSON(t, bad)
+		bad.ETag = "*"
+		wildcard := catalogJSON(t, bad)
+		bad.ETag = `W/"opaque"`
+		weak := catalogJSON(t, bad)
+		bad.ETag = "bad\x7f"
+		control := catalogJSON(t, bad)
 		bad = a
 		bad.Modified = "yesterday"
 		badModified := catalogJSON(t, bad)
 		bad = a
 		bad.Size = 0
 		badSize := catalogJSON(t, bad)
+		bad.Size = uint64(1) << 63
+		tooLarge := catalogJSON(t, bad)
 		for name, input := range map[string]string{
 			"empty": "", "duplicate": catalogJSON(t, a, a), "unsorted": catalogJSON(t, b, a),
 			"missing coordinate": missing, "mismatch": mismatched, "noncanonical": noncanonical, "wrong key": wrongKey,
-			"bad etag": badTag, "bad modified": badModified, "zero size": badSize,
+			"bad etag": badTag, "wildcard etag": wildcard, "weak etag": weak, "control in etag": control,
+			"bad modified": badModified, "zero size": badSize, "oversized tile": tooLarge,
 			"bad latitude":  catalogJSON(t, fixtureTile(90, 0)),
 			"bad longitude": catalogJSON(t, fixtureTile(0, 180)),
 			"trailing JSON": strings.TrimSpace(catalogJSON(t, a)) + " {}\n",
 			"unknown field": strings.Replace(raw, `"size":`, `"unexpected":42,"size":`, 1),
 		} {
 			t.Run(name, func(t *testing.T) {
-				if _, err := readCatalog(strings.NewReader(input)); err == nil {
+				if _, err := glo30catalog.Read(strings.NewReader(input)); err == nil {
 					t.Fatal("invalid catalog accepted")
 				}
 			})
@@ -103,9 +113,9 @@ func (s naive) parents(f uint64) naive {
 }
 
 func TestGeometry(t *testing.T) {
-	tiles := []tile{fixtureTile(-81, -180), fixtureTile(0, 5), fixtureTile(0, 6), fixtureTile(0, 179), fixtureTile(84, 0)}
-	slices.SortFunc(tiles, func(a, b tile) int { return strings.Compare(a.Key, b.Key) })
-	c, err := readCatalog(strings.NewReader(catalogJSON(t, tiles...)))
+	tiles := []glo30catalog.Tile{fixtureTile(-81, -180), fixtureTile(0, 5), fixtureTile(0, 6), fixtureTile(0, 179), fixtureTile(84, 0)}
+	slices.SortFunc(tiles, func(a, b glo30catalog.Tile) int { return strings.Compare(a.Key, b.Key) })
+	c, err := glo30catalog.Read(strings.NewReader(catalogJSON(t, tiles...)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,14 +142,14 @@ func TestGeometry(t *testing.T) {
 			}
 			cs, ps := naive{}, naive{}
 			for _, tile := range tiles {
-				for _, w := range space.Cover(tile.box(), native) {
+				for _, w := range space.Cover(tile.Box(), native) {
 					if w.Zone == z {
 						for cw := range w.Chunks(l.ChunkCells) {
 							cs[coord{cw.Row / l.ChunkCells, cw.Col / l.ChunkCells}] = true
 						}
 					}
 				}
-				for _, w := range space.Primary(tile.box(), native) {
+				for _, w := range space.Primary(tile.Box(), native) {
 					if w.Zone == z {
 						for cw := range w.Chunks(l.ChunkCells) {
 							ps[coord{cw.Row / l.ChunkCells, cw.Col / l.ChunkCells}] = true

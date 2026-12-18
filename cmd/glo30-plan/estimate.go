@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/solomonsealed/icechunk-utm/internal/glo30catalog"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
 
@@ -154,8 +155,8 @@ type geometry struct {
 	primary [63]chunkSet
 }
 
-func estimate(c catalog, sizes []uint64) (report, error) {
-	out := report{Bucket: catalogBucket, CatalogSHA256: c.sha, TileCount: len(c.tiles), SourceBytes: c.bytes,
+func estimate(c glo30catalog.Catalog, sizes []uint64) (report, error) {
+	out := report{Bucket: glo30catalog.Bucket, CatalogSHA256: c.SHA256, TileCount: len(c.Tiles), SourceBytes: c.Bytes,
 		GridVersion: space.GridVersion, NativeLevel: native.String(), OverlapMetres: space.OverlapM,
 		ManifestPartitionSide: manifestSide, BytesPerCell: bytesPerCell, ManifestReferenceScenarioBytesPerChunk: scenarioBytesPerReference}
 	zones := space.Zones()
@@ -175,9 +176,9 @@ func estimate(c catalog, sizes []uint64) (report, error) {
 			g.primary[z] = forLayout(z, native, size)
 		}
 	}
-	for _, t := range c.tiles {
-		cover := space.Cover(t.box(), native)
-		primary := space.Primary(t.box(), native)
+	for _, t := range c.Tiles {
+		cover := space.Cover(t.Box(), native)
+		primary := space.Primary(t.Box(), native)
 		if len(cover) == 0 {
 			return report{}, fmt.Errorf("no grid coverage for %s", t.Key)
 		}
