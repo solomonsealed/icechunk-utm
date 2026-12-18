@@ -272,10 +272,46 @@ exercise a disk-backed target, a retained tag, repeat promotion, interruption,
 and refusal when the target gained its own commit. For a manual rehearsal, use
 separate temporary directories with `storage.NewLocal` for both repositories.
 
-Landing a scratch branch inside one repository requires a conditional reset
-against the recorded `main` snapshot. Icechunk v0.3.0 exposes
-`ResetBranchFrom`. The UTM workflow still needs to retain the fork snapshot
-and check scratch ancestry before the reset. [Promotion follow-up](https://github.com/solomonsealed/icechunk-utm/issues/18)
+### Landing a scratch branch in one repository
+
+Use a scratch branch when a separate staging repository is unnecessary. To
+fork it, call `ForkScratch` and durably record the returned main snapshot before
+any scratch writes:
+
+```go
+from, err := db.ForkScratch(ctx, "scratch-ingest")
+```
+
+Open another DB handle and set its `Branch` to `"scratch-ingest"` for updates
+and overview rebuilds. Keep the original `from` unchanged, including when
+resuming. If the fork or saving its ID fails, leave that branch unused and
+start a new named fork.
+
+When the work is complete, freeze scratch writers, resolve the scratch
+snapshot, and check representative reads at that exact snapshot. Land the
+reviewed ID together with the original main snapshot:
+
+```go
+tip, err := db.Repository().LookupBranch(ctx, "scratch-ingest")
+// Verify reads through db.Reader(ctx, icechunk.AtSnapshot(tip)).
+err = db.LandScratch(ctx, tip, from)
+```
+
+`LandScratch` first checks that the proposed tip descends from `from`. Then
+Icechunk's `ResetBranchFrom` conditionally updates `main` only if it still
+points at `from`. If another commit moves main before the reset, the landing returns
+`*icechunk.ConflictError` (matching `icechunk.ErrConflict`) with the expected
+and actual main snapshots. A tip on another lineage returns `ErrDiverged`.
+Neither refusal replaces main's winning history. Keep the scratch branch
+for inspection, fork from the new main and replay the work as needed.
+Do not refresh the old fork's expected snapshot to force it through.
+
+After an interrupted landing, resolve main with a fresh reader. If main
+already points at the reviewed tip, verify that result. Otherwise retry with
+the same two IDs; on conflict, keep the winning history and follow the replay
+procedure above. Pause expiration while scratch work remains in flight.
+`LandScratch` changes main's reference only, keeping the snapshot IDs and
+the scratch branch intact.
 
 ## What it costs
 
@@ -299,7 +335,6 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 | Other datum shifts | geozarr-go shifts from NAD83(2011) and the ITRF and WGS 84 realizations only | A source in another frame, such as NAD83 (1986) or ETRS89, is refused. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
-| Landing a scratch branch on `main` only if `main` hasn't moved | UTM needs to record and validate the fork snapshot | Use `ResetBranchFrom` from icechunk-go v0.3.0 after checking scratch ancestry |
 
 Other things to know:
 

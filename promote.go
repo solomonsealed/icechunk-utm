@@ -19,7 +19,8 @@ import (
 // doesn't: a commit, branch or tag of its own, or another first snapshot. Or
 // the two differ in config or feature flags, which staging must not change.
 // Promoting would drop the target's history or settings, so nothing is
-// promoted.
+// promoted. LandScratch also returns ErrDiverged for a scratch snapshot
+// outside the saved main snapshot's lineage.
 var ErrDiverged = errors.New("utmdb: target has diverged from staging")
 
 // PromoteOptions tunes Promote.
