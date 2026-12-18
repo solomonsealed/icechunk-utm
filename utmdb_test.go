@@ -1057,6 +1057,51 @@ func TestZoneList(t *testing.T) {
 	}
 }
 
+// An empty, non-nil zone list is refused, when a layer is created and when one
+// is read. Only a nil list means every zone.
+func TestEmptyZoneList(t *testing.T) {
+	db := newDB(t)
+	before := commits(t, db)
+	l := Layer{Name: "none", DataType: "float32", Native: space.KM1, Zones: []space.Zone{}}
+	if err := db.CreateLayer(ctx, l); !errors.Is(err, ErrInvalidLayer) {
+		t.Fatalf("CreateLayer with Zones: []space.Zone{}: %v, want ErrInvalidLayer", err)
+	}
+	if got := commits(t, db); got != before {
+		t.Errorf("the refused layer made %d commits", got-before)
+	}
+	// The name is still free.
+	l.Zones = []space.Zone{33}
+	if err := db.CreateLayer(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	inside := source.Func{Box: space.Box{West: 15, South: 47, East: 15.01, North: 47.01}, At: always}
+	if res, err := db.Update(ctx, nil, Patch{Layer: "none", Source: inside}); err != nil || res.Chunks[33] != 1 {
+		t.Errorf("update in zone 33: %+v, %v", res, err)
+	}
+
+	// Another writer's layer that lists no zones doesn't load as every zone.
+	s, err := db.repo.WritableSession(ctx, db.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, zones := range map[string]any{"empty": []any{}, "all": nil} {
+		info := map[string]any{"name": name, "native": "1km", "spatial_chunk": 1000,
+			"variables": []any{map[string]any{"name": name, "data_type": "float32", "aggregate": "mean"}}}
+		if zones != nil {
+			info["zones"] = zones
+		}
+		if err := s.CreateGroup(ctx, "/layers/"+name, map[string]any{layerAttr: info}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := loadLayer(s, "empty"); err == nil {
+		t.Errorf("a stored layer with zones [] loads with %d zones", len(got.zones))
+	}
+	if got, err := loadLayer(s, "all"); err != nil || len(got.zones) != 62 {
+		t.Errorf("a stored layer without zones: %+v, %v; want every zone", got, err)
+	}
+}
+
 // A layer over time: a patch fills one time step and leaves the others alone.
 func TestLeadingDimension(t *testing.T) {
 	for _, chunk := range []uint64{1, 2} {
