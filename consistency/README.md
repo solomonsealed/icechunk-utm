@@ -24,6 +24,9 @@ bilinear kernel, and the two differ by 0.22 m in a window rising 740 m. At
 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under
 COPERNICUS by the European Union and ESA; all rights reserved.
 
+The [Kvalsund ingest pilot](copernicus-pilot.md) rehearses cancellation, resume
+and readback on local storage and records the proposed limits for a staging run.
+
 The live CTrees test reads two time steps of a box at 60°W into a `(time, y, x)`
 layer at 100 m, in one commit, and rebuilds overviews. Each zone samples the
 source on its own, so the overlap shows how far two independent resamplings of
