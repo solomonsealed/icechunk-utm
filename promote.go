@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,8 +45,13 @@ type Promotion struct {
 // promoted are the prefixes Promote copies, in this order. An object refers
 // only to objects of the prefixes before its own, so none reaches the target
 // before what it refers to: a snapshot's manifests and chunks are there before
-// it is, even for a reader that opens it by id. The repo object goes last.
-var promoted = []string{"chunks/", "manifests/", "transactions/", "snapshots/", "overwritten/"}
+// it is, even for a reader that opens it by id, and so are the ingest locks its
+// zones' states name. Under sources/, only those locks are copied. The repo
+// object goes last.
+var promoted = []string{sourcesPrefix, "chunks/", "manifests/", "transactions/", "snapshots/", "overwritten/"}
+
+// sourcesPrefix holds the locks Ingest stores, at LockKey(source, hash).
+const sourcesPrefix = "sources/"
 
 const repoKey = "repo"
 
@@ -61,19 +69,21 @@ const promoteTries = 5
 // before staging is copied from it or after a promotion, never in staging.
 // The target takes staging's operations log, which continues its own.
 //
-// It copies the chunks, manifests, transaction logs and snapshots that the
-// target lacks, then the copies of earlier repo objects that hold the
-// operations log, and replaces the target's repo object last, with a
-// conditional write, after keeping a copy of it as the spec requires. Until
-// then, readers of the target see what they saw before. Promote never
+// It copies the ingest locks, chunks, manifests, transaction logs and
+// snapshots that the target lacks, then the copies of earlier repo objects
+// that hold the operations log, and replaces the target's repo object last,
+// with a conditional write, after keeping a copy of it as the spec requires.
+// Until then, readers of the target see what they saw before. Promote never
 // rewrites or deletes an object, so a promotion that failed can run again, and
 // copies only what it hadn't.
 //
 // Both repositories are spec v2 and online, and the target may be empty.
 // staging must be listable, and the target listable and writable. Neither
 // may be expired or garbage collected while Promote runs. Everything under
-// staging's prefixes is copied, garbage included, and virtual chunks are not,
-// since they live outside the repository.
+// staging's prefixes is copied, garbage included, except that only the locks
+// are copied from sources/. Virtual chunks are not, since they live outside
+// the repository, and neither is anything else at staging's root, such as the
+// file a local storage takes to serialize its writes.
 func Promote(ctx context.Context, target, staging storage.Storage, opts *PromoteOptions) (*Promotion, error) {
 	tw, ok := target.(storage.Writer)
 	if !ok {
@@ -129,6 +139,9 @@ func Promote(ctx context.Context, target, staging storage.Storage, opts *Promote
 		}
 		var todo []string
 		for _, k := range keys {
+			if prefix == sourcesPrefix && !isLockKey(k) {
+				continue
+			}
 			if held[k] {
 				res.Present++
 			} else {
@@ -169,6 +182,26 @@ func Promote(ctx context.Context, target, staging storage.Storage, opts *Promote
 			return nil, err
 		}
 	}
+}
+
+// isLockKey reports whether key is where Ingest stores a lock: LockKey(source,
+// hash), with a source name and the hex SHA-256 of the lock. Nothing else
+// under sources/ is the repository's.
+func isLockKey(key string) bool {
+	rest, ok := strings.CutPrefix(key, sourcesPrefix)
+	if !ok {
+		return false
+	}
+	source, file, ok := strings.Cut(rest, "/")
+	if !ok || !layerName.MatchString(source) {
+		return false
+	}
+	hash, ok := strings.CutSuffix(file, ".lock.json")
+	if !ok || len(hash) != hex.EncodedLen(sha256.Size) {
+		return false
+	}
+	_, err := hex.DecodeString(hash)
+	return err == nil
 }
 
 // readTarget returns the target's repo object and its version, or nil if the

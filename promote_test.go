@@ -203,6 +203,87 @@ func TestPromote(t *testing.T) {
 	}
 }
 
+// The README's flow: ingest into staging, then promote. The lock that every
+// zone's state names reaches the target before any snapshot does, so a rerun
+// of the ingest on the target finds it and every zone done, and so does a
+// staging repository forked from the target. Nothing else under sources/, and
+// nothing at staging's root, is promoted.
+func TestPromoteAfterIngest(t *testing.T) {
+	staging := storage.NewMemory(nil)
+	db := newIngestDB(t, staging)
+	lock := []byte(`{"files":[{"name":"a.tif","sha256":"00"}]}`)
+	const tag = "ingest/test/2026-12-18"
+	p := Patch{Layer: "surface", Source: source.Func{Box: ingestBox, At: always}}
+	opts := &IngestOptions{Source: "test", Lock: lock, Tag: tag}
+	res, err := db.Ingest(ctx, p, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := LockKey("test", res.Lock)
+	// Not the repository's: a file beside the lock, another repository under
+	// sources/, and a local storage's write lock at the root.
+	for _, k := range []string{"sources/test/notes.txt", "sources/patch-1/repo", ".icechunk-go.lock"} {
+		if _, err := staging.Put(ctx, k, []byte("x"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mem := storage.NewMemory(nil)
+	target := &hooked{Memory: mem, before: func(k string) error {
+		if strings.HasPrefix(k, "snapshots/") {
+			if _, err := mem.Get(ctx, key, nil); err != nil {
+				t.Errorf("%s reached the target before the lock: %v", k, err)
+			}
+		}
+		return nil
+	}}
+	if _, err := Promote(ctx, target, staging, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mem.List(ctx, "sources/"); err != nil || !slices.Equal(got, []string{key}) {
+		t.Fatalf("the target's sources/: %v, %v; want %s", got, err, key)
+	}
+	if stored, err := mem.Get(ctx, key, nil); err != nil || !bytes.Equal(stored, lock) {
+		t.Errorf("the target's lock: %q, %v", stored, err)
+	}
+	if _, err := mem.Get(ctx, ".icechunk-go.lock", nil); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("the root's write lock was promoted: %v", err)
+	}
+
+	tdb, err := Open(ctx, mem, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, z := range ingestZones {
+		if st := stateOf(t, tdb, icechunk.AtTag(tag), z, "test"); st.Lock != res.Lock {
+			t.Errorf("zone %s's state on the target: %+v", z, st)
+		}
+	}
+	held := func() int {
+		keys, err := mem.List(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(keys)
+	}
+	before := held()
+	again, err := tdb.Ingest(ctx, p, opts)
+	if err != nil || len(again.Snapshots) != 0 || !slices.Equal(again.Skipped, ingestZones) || again.Tagged != res.Tagged {
+		t.Errorf("rerun on the target: %+v, %v", again, err)
+	}
+	if got := held(); got != before {
+		t.Errorf("the rerun on the target stored %d objects", got-before)
+	}
+
+	next := storage.NewMemory(nil)
+	if _, err := Promote(ctx, next, mem, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := next.Get(ctx, key, nil); err != nil || !bytes.Equal(stored, lock) {
+		t.Errorf("the next staging's lock: %q, %v", stored, err)
+	}
+}
+
 var errBroken = errors.New("broken")
 
 // hooked is a target whose writes can fail, before or after they land, or look
