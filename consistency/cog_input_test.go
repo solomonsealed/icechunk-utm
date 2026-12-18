@@ -160,7 +160,8 @@ func (g gdalWarp) window(t *testing.T) space.Window {
 // check compares the values r reads in w with gdalwarp's, among the cells the
 // zone holds: the mean and standard deviation of the differences where both
 // have a value, which may be at most sd, and the cells only one of them has.
-func (g gdalWarp) check(t *testing.T, r *utmdb.Reader, layer string, w space.Window, sd float64) {
+// It returns the number of cells with different validity masks.
+func (g gdalWarp) check(t *testing.T, r *utmdb.Reader, layer string, w space.Window, sd float64) int {
 	t.Helper()
 	piece, err := r.ReadWindow(t.Context(), layer, w, nil)
 	if err != nil {
@@ -204,4 +205,5 @@ func (g gdalWarp) check(t *testing.T, r *utmdb.Reader, layer string, w space.Win
 	if math.Abs(mean) > 0.01 || spread > sd || differentMask > both/50 {
 		t.Errorf("%d cells: mean %g, standard deviation %g, mismatched masks %d", both, mean, spread, differentMask)
 	}
+	return differentMask
 }
