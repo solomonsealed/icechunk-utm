@@ -7,7 +7,7 @@ tools themselves when they are available.
 | --- | --- | --- | --- |
 | Cell centres, lon/lat, scale factor, convergence in all 62 zones | PROJ, through pyproj | Recorded, `space` tests | 744 cells: worst 0.1 µm, scale within 3e-10, convergence within 1e-9° |
 | Datum shifts from NAD83(2011) and NAVD88 heights to WGS 84 (G2296) at 2020.0, with EGM2008 and ellipsoidal heights, through synthetic GEOID18 and EGM2008 grids | PROJ 9.8.1, through pyproj, picking its own operations | Recorded, `consistency` tests | 40 points: positions within 0.01 µm, heights within 0.05 µm. 40 cells of a NAD83(2011) raster across the 10\|11 strip edge, through `Update`, within float32's step of PROJ's heights |
-| COPC update with ground minimum and point count on the 1 m lattice across the UTM 10\|11 strip edge | PDAL 2.10.2, with a datum pipeline selected by PROJ 9.8.1 | Recorded, 4,800 synthetic points and the same geoid fixtures as the datum test | Counts match exactly. Across both zones, 5,200 populated height cells match within 0.0001 m. |
+| COPC update with ground minimum and point count on the 1 m lattice across the UTM 10\|11 strip edge | PDAL 2.10.2, with a datum pipeline selected by PROJ 9.8.1 | Recorded, 4,800 synthetic points and the same geoid fixtures as the datum test | Counts match exactly. Across both zones, 5,200 populated height cells match within 0.0001 m. [Public 3DEP replay](public-3dep.md) uses the 17\|18 strip edge. |
 | Bilinear and nearest warps | `gdalwarp -et 0` | Recorded, `warp` tests | Bilinear mean difference 0.0004 m, standard deviation 0.0005 m, on a surface spanning about 2 km |
 | Average and mode overviews, factors 2 and 5 | `gdaladdo` | Recorded, `overview` tests | Average within float32 rounding (1e-4), mode identical |
 | Copernicus DEM tiles through `cogsrc` and `source.Raster` into a 25 m layer, in both zones holding the ground beside a strip edge: one in the Alps, one at 70°N, where cells are 3" by 1" | `gdalwarp -r bilinear -et 0` | Recorded, on crops of the tiles; live, `UTM_LIVE` | 70°N: mean difference 0.0002 m, standard deviation 0.0015 m. Alps: mean 0.002 m, standard deviation 0.22 m: see below |
@@ -44,6 +44,7 @@ python3.13 -m venv .venv && .venv/bin/pip install -r consistency/requirements.tx
 UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -run StandardReaders -v
 UTM_LIVE=1 go test ./consistency/ -run CTrees -v     # reads s3://ctrees-agb-100m-global
 UTM_LIVE=1 go test ./consistency/ -run Copernicus -v # reads Copernicus DEM tiles over HTTPS
+UTM_3DEP_DIR=/path/to/scratch go test ./consistency/ -run Public3DEP -v # pinned tile and local PDAL reference
 UTM_GDAL=1 go test ./consistency/ -run GDAL -v       # needs GDAL 3.13 or later on the PATH
 ```
 

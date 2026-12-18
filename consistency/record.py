@@ -296,11 +296,13 @@ def record_datum():
 PDAL = "pdal/pdal@sha256:30c27e405147a0e160d24b4fa7a4d567b15644ea5b34ab1f20ff9c544eee9012"
 
 
-def pdal(pipeline, data):
-    """Runs a PDAL pipeline in Docker, with data at /data, and the synthetic geoid grids in place of
-    GEOID18's and EGM2008's: PROJ's network is off, so it doesn't fetch the real ones."""
+def pdal(pipeline, data, grids=None):
+    """Runs a PDAL pipeline in Docker with data at /data and local grids at /grids.
+    The default grids are synthetic. PROJ's network is off."""
+    if grids is None:
+        grids = OUT / "grids"
     subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
-                    "-i", "-v", f"{data}:/data", "-v", f"{(OUT / 'grids').resolve()}:/grids:ro",
+                    "-i", "-v", f"{data}:/data", "-v", f"{grids.resolve()}:/grids:ro",
                     "-e", "PROJ_NETWORK=OFF", "-e", "PROJ_DATA=/opt/conda/envs/pdal/share/proj:/grids",
                     PDAL, "pdal", "pipeline", "--stdin"], input=json.dumps(pipeline).encode(), check=True)
 
