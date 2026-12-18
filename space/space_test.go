@@ -411,6 +411,69 @@ func TestFit(t *testing.T) {
 	}
 }
 
+// A point is in the one half-open cell CellOf names, also on a cell edge: a
+// central meridian, the equator or a pole (#80).
+func TestPointBoxOnCellEdge(t *testing.T) {
+	check := func(name string, lon, lat float64, want Window) {
+		t.Helper()
+		b := Box{lon, lat, lon, lat}
+		if w, ok := Fit(b, want.Level); !ok || w != want {
+			t.Errorf("%s at %s: Fit = %+v, %v, want %+v", name, want.Level, w, ok, want)
+		}
+		if ws := Cover(b, want.Level); len(ws) != 1 || ws[0] != want {
+			t.Errorf("%s at %s: Cover = %+v, want %+v", name, want.Level, ws, want)
+		}
+		if ws := Primary(b, want.Level); len(ws) != 1 || ws[0] != want {
+			t.Errorf("%s at %s: Primary = %+v, want %+v", name, want.Level, ws, want)
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		lon, lat float64
+		zone     Zone
+		row, col uint64
+	}{
+		{"central meridian of zone 32", 9, 47.1, 32, 167348, 16000},
+		{"central meridian of zone 33", 15, 47.1, 33, 167348, 16000},
+		{"equator", 14.9, 0, 33, 376000, 15554},
+		{"equator on a central meridian", 9, 0, 32, 376000, 16000},
+		{"off any edge", 14.9, 47.1, 33, 167348, 15696},
+		{"north pole", 0, 90, UPSNorth, 80000, 80000},
+		{"south pole", 0, -90, UPSSouth, 80000, 80000},
+	} {
+		x, y, err := c.zone.CRS().Forward(c.lon, c.lat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row, col, ok := (Layout{c.zone, M25}).CellOf(x, y); !ok || row != c.row || col != c.col {
+			t.Fatalf("%s: CellOf = %d, %d, %v, want %d, %d", c.name, row, col, ok, c.row, c.col)
+		}
+		check(c.name, c.lon, c.lat, Window{c.zone, M25, c.row, c.col, 1, 1})
+	}
+	// Easting 500 km, the equator and the poles are cell edges at every level.
+	for _, level := range Levels() {
+		for _, c := range []struct {
+			name     string
+			lon, lat float64
+			zone     Zone
+		}{
+			{"equator on a central meridian", 9, 0, 32},
+			{"north pole", 0, 90, UPSNorth},
+			{"south pole", 0, -90, UPSSouth},
+		} {
+			x, y, err := c.zone.CRS().Forward(c.lon, c.lat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, col, ok := Layout{c.zone, level}.CellOf(x, y)
+			if !ok {
+				t.Fatalf("%s at %s: no cell", c.name, level)
+			}
+			check(c.name, c.lon, c.lat, Window{c.zone, level, row, col, 1, 1})
+		}
+	}
+}
+
 func TestHeld(t *testing.T) {
 	inside := Window{33, M25, 100_000, 15_000, 1000, 1000}
 	if all, none := inside.Held(); !all || none {

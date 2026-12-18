@@ -200,6 +200,9 @@ func (z Zone) window(b Box, level Level, overlap float64) (Window, bool) {
 	r1 := math.Ceil((l.YEdge(0) - ymin) / c)
 	c0 := math.Floor((xmin - l.XEdge(0)) / c)
 	c1 := math.Ceil((xmax - l.XEdge(0)) / c)
+	// Cells are half-open, as CellOf has them, so an extent with no width or
+	// height on a cell edge, such as a point, is in the cell east or south of it.
+	r1, c1 = max(r1, r0+1), max(c1, c0+1)
 	r0, c0 = max(r0, 0), max(c0, 0)
 	r1, c1 = min(r1, float64(rows)), min(c1, float64(cols))
 	if r0 >= r1 || c0 >= c1 {
