@@ -1439,6 +1439,54 @@ func TestCodecTypes(t *testing.T) {
 	}
 }
 
+// Every integer type stores its least and greatest values that a float64
+// holds, and refuses the next float64 past each with ErrRange. 2^63 - 1 and
+// 2^64 - 1 aren't float64s: they round to 2^63 and 2^64, past int64 and uint64.
+func TestIntegerRange(t *testing.T) {
+	box := space.Box{West: 14.9, South: 47.1, East: 14.9, North: 47.1}
+	for _, c := range []struct {
+		dtype string
+		fill  any
+		in    []float64
+		out   []float64
+	}{
+		{"int8", int8(1), []float64{-128, 127}, []float64{-129, 128}},
+		{"int16", int16(1), []float64{-32768, 32767}, []float64{-32769, 32768}},
+		{"int32", int32(1), []float64{-2147483648, 2147483647}, []float64{-2147483649, 2147483648}},
+		{"int64", int64(1), []float64{-0x1p63, 0x1p63 - 1024}, []float64{-0x1p63 - 2048, 0x1p63}},
+		{"uint8", uint8(1), []float64{0, 255}, []float64{-1, 256}},
+		{"uint16", uint16(1), []float64{0, 65535}, []float64{-1, 65536}},
+		{"uint32", uint32(1), []float64{0, 4294967295}, []float64{-1, 4294967296}},
+		{"uint64", uint64(1), []float64{0, 0x1p64 - 2048}, []float64{-1, 0x1p64}},
+	} {
+		db := newDB(t)
+		if err := db.CreateLayer(ctx, Layer{Name: "v", DataType: c.dtype, Fill: c.fill, Native: space.KM1, Zones: []space.Zone{33}}); err != nil {
+			t.Fatalf("%s: %v", c.dtype, err)
+		}
+		for _, v := range c.out {
+			if _, err := db.Update(ctx, nil, Patch{Layer: "v", Source: arrayCell{box, v}}); !errors.Is(err, ErrRange) {
+				t.Errorf("%s: writing %.0f: %v, want ErrRange", c.dtype, v, err)
+			}
+		}
+		for _, v := range c.in {
+			if _, err := db.Update(ctx, nil, Patch{Layer: "v", Source: arrayCell{box, v}}); err != nil {
+				t.Fatalf("%s: writing %.0f: %v", c.dtype, v, err)
+			}
+			r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ps, err := r.Read(ctx, "v", box, 0, nil)
+			if err != nil || len(ps) != 1 {
+				t.Fatalf("%s: %d pieces, %v", c.dtype, len(ps), err)
+			}
+			if got := ps[0].Float64s()[0]; got != v {
+				t.Errorf("%s: wrote %.0f, read %.0f", c.dtype, v, got)
+			}
+		}
+	}
+}
+
 // A raster through geozarr-go: a lat/lon Zarr dataset, as CTrees and the exporter
 // read one, across a zone edge.
 func TestRasterSource(t *testing.T) {

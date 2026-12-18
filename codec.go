@@ -16,7 +16,9 @@ type codec struct {
 	size          int
 	scale, offset float64
 	fill          []byte
-	lo, hi        float64 // the stored range of an integer type
+	// lo ≤ s < hi is the stored range of an integer type. Both are powers of
+	// two, which a float64 holds exactly: the greatest int64, 2^63 - 1, isn't.
+	lo, hi float64
 }
 
 func newCodec(a *zarr.Array) (*codec, error) {
@@ -41,9 +43,9 @@ func newCodec(a *zarr.Array) (*codec, error) {
 	bits := float64(8 * c.size)
 	switch c.kind {
 	case zarr.KindInt:
-		c.lo, c.hi = -math.Pow(2, bits-1), math.Pow(2, bits-1)-1
+		c.lo, c.hi = -math.Pow(2, bits-1), math.Pow(2, bits-1)
 	case zarr.KindUint:
-		c.lo, c.hi = 0, math.Pow(2, bits)-1
+		c.lo, c.hi = 0, math.Pow(2, bits)
 	}
 	return c, nil
 }
@@ -131,8 +133,9 @@ func (c *codec) encode(b []byte, i int, v float64) error {
 		return nil
 	}
 	s = math.Round(s)
-	if s < c.lo || s > c.hi {
-		return fmt.Errorf("%w: %g stores as %g, outside %g to %g", ErrRange, v, s, c.lo, c.hi)
+	// Converting a float64 outside the type gives what the platform gives.
+	if !(s >= c.lo && s < c.hi) {
+		return fmt.Errorf("%w: %g stores as %g, outside [%g, %g)", ErrRange, v, s, c.lo, c.hi)
 	}
 	switch c.kind {
 	case zarr.KindInt:
