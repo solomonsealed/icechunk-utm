@@ -365,7 +365,7 @@ func (db *DB) ingestZoneOnce(ctx context.Context, p Patch, opts *IngestOptions, 
 	if err := setZoneState(ctx, s, l.Name, plan.zone, opts.Source, st); err != nil {
 		return icechunk.SnapshotID{}, 0, false, err
 	}
-	md := map[string]any{ingestKey: opts.Source, lockKey: want.Lock, "utm:ingest_zone": plan.zone.String()}
+	md := map[string]any{ingestKey: opts.Source, lockKey: want.Lock}
 	if p.AssumeFrame != "" {
 		md[assumedKey] = []string{p.AssumeFrame}
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -241,10 +242,17 @@ func inspectHistory(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash strin
 				if p.Full == nil {
 					zone = p.Zones[len(h.completed)] // existing serial sample histories
 				} else {
-					name, _ := si.Metadata["utm:ingest_zone"].(string)
+					// Keep the native ingest's established compact metadata.
+					// Its canonical commit message identifies the zone; the
+					// layer state below independently verifies the lock.
+					message, ok := strings.CutPrefix(si.Message, fmt.Sprintf("ingest %s into %s, zone ", sourceName, layerName))
+					name, count, separated := strings.Cut(message, ": ")
+					n, countOK := strings.CutSuffix(count, " chunks")
+					chunks, nerr := strconv.Atoi(n)
 					var err error
 					zone, err = space.ParseZone(name)
-					if err != nil || !slices.Contains(p.Zones, zone) || h.completed[zone] {
+					if !ok || !separated || !countOK || nerr != nil || chunks < 0 || err != nil || zone.String() != name ||
+						!slices.Contains(p.Zones, zone) || h.completed[zone] {
 						return h, fmt.Errorf("unexpected or duplicate native zone in %s", si.ID)
 					}
 				}

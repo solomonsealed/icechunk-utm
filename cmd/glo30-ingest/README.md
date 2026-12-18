@@ -1,8 +1,9 @@
 # Bounded local GLO-30 ingest
 
 `glo30-ingest` plans and runs a finite, SHA-256-locked local DEM inventory.
-It uses the aligned [COG mosaic source](../../consistency/copernicus-mosaic.md)
-and the same candidate planner as `DB.Ingest`. A single executor creates a
+It supports aligned [COG mosaics](../../consistency/copernicus-mosaic.md),
+a bounded public catalog sample, and a complete downloaded catalog. Each
+uses the same candidate planner as `DB.Ingest`. A single executor creates a
 local Icechunk repository with a `dem` layer at 25 m, commits each zone once,
 and rebuilds all four overview levels. This is preparation for
 [issue #24](https://github.com/solomonsealed/icechunk-utm/issues/24).
@@ -243,9 +244,9 @@ go build -o ./glo30-ingest ./cmd/glo30-ingest
   -max-input-bytes 33554432 -max-chunks 600000 \
   -max-repo-bytes 4000000000000 -max-repo-objects 1200000 \
   -max-verify-bytes 589148446615 -max-local-range-bytes 4000000000000 \
-  -max-local-range-reads 32000000 -max-open-files 6 \
+  -max-local-range-reads 32000000 -max-open-files 12 \
   -max-tiles-per-window 512 -cache-tiles 32 \
-  -zone-concurrency 1 -chunk-concurrency 3 -timeout 720h \
+  -zone-concurrency 1 -chunk-concurrency 8 -timeout 720h \
   > "$root/full-plan.json"
 sha256sum "$root/full-plan.json"
 ```
@@ -309,3 +310,24 @@ three-zone subset including UPS South, verifies changed-manifest and
 changed-size refusal before output, interrupts after both a native and an
 overview zone commit, resumes both stages, reads the resulting DEM and
 four overview levels, and checks the byte-identical completed rerun.
+
+On 2026-12-18, the full runner was also calibrated on an exFAT local
+external drive with the two complete public tiles N00 E011 and N00 E012
+spanning zones 32 and 33. Their locked catalog SHA-256 was
+`9e0683ca7571c139fe814a1796ee4a60fa3b836c5aaa61aea165b85cc7e2c06d`
+and finalized download manifest SHA-256 was
+`dcb3bc3114920aebda0318d761814214a9da61a81b183b735e4f653ceb466a1d`.
+Both runs used 1000-cell chunks and one concurrent zone. Each processed
+72 native candidates, wrote 60 native and 30 overview chunks, verified
+93,679,759 input bytes once, reserved 371,389,386 bytes across 162 ranges,
+and completed both immutable tags. The results were:
+
+| Concurrent native chunks | Elapsed | Peak RSS | Logical repository bytes | Reserved files |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 23.54 s | 435,216 KiB | 142,798,283 | 130 |
+| 8 | 15.37 s | 730,632 KiB | 142,799,909 | 130 |
+
+An exact rerun at concurrency 8 returned the same tags, opened no source
+TIFFs, and preserved SHA-256 digests of all 130 repository files. The table
+measures this finite two-tile sample; actual global throughput and storage
+depend on the remaining terrain, tile shapes, host and drive.
