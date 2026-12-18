@@ -367,35 +367,53 @@ func (u *patchRun) array(ctx context.Context, z space.Zone) (*openArray, error) 
 // plan finds the windows the patch's source covers, and returns how many
 // chunks they span.
 func (u *patchRun) plan(ctx context.Context) (int, error) {
-	if src, ok := u.src.(interface {
+	windows, n, err := SourceWindows(ctx, u.src, u.layer.native, u.chunk)
+	u.windows = windows
+	return n, err
+}
+
+// SourceWindows returns the candidate windows and number of native chunks
+// that Update or Ingest would plan for a source already in the layer's frame.
+// It uses sparse coverage if the source provides it. Callers can use this
+// before creating a repository to lock the geographic work and bound its size.
+// A window may contain cells for which the source has no valid value.
+func SourceWindows(ctx context.Context, src Source, level space.Level, chunk uint64) ([]space.Window, int, error) {
+	if src == nil {
+		return nil, 0, fmt.Errorf("utmdb: source required for coverage planning")
+	}
+	if !slices.Contains(space.Levels(), level) || (chunk != space.ChunkCells && chunk != 500 && chunk != 250) {
+		return nil, 0, fmt.Errorf("utmdb: invalid coverage layout %s, chunk %d", level, chunk)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if sparse, ok := src.(interface {
 		CoverageAt(context.Context, space.Level) ([]space.Box, error)
 	}); ok {
-		boxes, err := src.CoverageAt(ctx, u.layer.native)
+		boxes, err := sparse.CoverageAt(ctx, level)
 		if err != nil {
-			return 0, err
+			return nil, 0, err
 		}
-		windows, n, err := coverageWindows(ctx, boxes, u.layer.native, u.chunk)
-		u.windows = windows
-		return n, err
+		return coverageWindows(ctx, boxes, level, chunk)
 	}
 	var box space.Box
 	var err error
-	if src, ok := u.src.(interface {
+	if sized, ok := src.(interface {
 		BoundsAt(context.Context, space.Level) (space.Box, error)
 	}); ok {
-		box, err = src.BoundsAt(ctx, u.layer.native)
+		box, err = sized.BoundsAt(ctx, level)
 	} else {
-		box, err = u.src.Bounds(ctx)
+		box, err = src.Bounds(ctx)
 	}
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	u.windows = space.Cover(box, u.layer.native)
+	windows := space.Cover(box, level)
 	n := 0
-	for _, w := range u.windows {
-		n += chunksAcross(w.Row, w.Rows, u.chunk) * chunksAcross(w.Col, w.Cols, u.chunk)
+	for _, w := range windows {
+		n += chunksAcross(w.Row, w.Rows, chunk) * chunksAcross(w.Col, w.Cols, chunk)
 	}
-	return n, nil
+	return windows, n, nil
 }
 
 // chunksAcross returns how many chunks of size cells cells [from, from+n) span.
