@@ -25,6 +25,66 @@ func (b Box) Centre() (lon, lat float64) {
 	return WrapLon((b.West + east) / 2), (b.South + b.North) / 2
 }
 
+// ZoneParts divides a WGS 84 box (longitude and latitude in degrees) at the
+// UTM strip meridians, the two polar limits and the antimeridian. Parts run
+// south to north, then west to east along the box, including across the
+// antimeridian. Polar bands are cut only at the antimeridian.
+//
+// Each part has one zone that holds it. Its window may still be too large to
+// read in one go. Longitudes outside [-180, 180] are wrapped, and an eastward
+// span of 360 degrees or more covers the whole world in longitude. Invalid
+// or zero-area boxes return nil.
+func ZoneParts(b Box) []Box {
+	if !(b.South >= -90 && b.South < b.North && b.North <= 90) ||
+		math.IsNaN(b.West) || math.IsInf(b.West, 0) ||
+		math.IsNaN(b.East) || math.IsInf(b.East, 0) {
+		return nil
+	}
+	if b.East-b.West >= 360 {
+		b.West, b.East = -180, 180
+	} else {
+		if b.West < -180 || b.West > 180 {
+			b.West = WrapLon(b.West)
+		}
+		if b.East < -180 || b.East > 180 {
+			b.East = WrapLon(b.East)
+		}
+		// The two representations of the antimeridian coincide. Only
+		// the positive span handled above denotes the whole world.
+		if b.West == -180 && b.East == 180 {
+			return nil
+		}
+	}
+	var parts []Box
+	for _, north := range []float64{UTMSouth, UTMNorth, b.North} {
+		if north <= b.South || north > b.North {
+			continue
+		}
+		band := Box{b.West, b.South, b.East, north}
+		b.South = north
+		polar := band.North <= UTMSouth || band.South >= UTMNorth
+		for _, part := range band.split() {
+			if part.West >= part.East {
+				continue
+			}
+			if !polar {
+				for z := Zone(1); z < 60; z++ {
+					edge := z.CentralMeridian() + 3
+					if edge >= part.East {
+						break
+					}
+					if edge > part.West {
+						parts = append(parts, Box{part.West, part.South, edge, part.North})
+						part.West = edge
+					}
+				}
+			}
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
 // Cover returns one window per zone holding part of the box, overlap included,
 // clipped to the zone's array. A window is a rectangle in the zone's
 // coordinates, so it can hold cells outside the box.
