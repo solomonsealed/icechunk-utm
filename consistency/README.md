@@ -11,6 +11,7 @@ tools themselves when they are available.
 | Bilinear and nearest warps | `gdalwarp -et 0` | Recorded, `warp` tests | Bilinear mean difference 0.0004 m, standard deviation 0.0005 m, on a surface spanning about 2 km |
 | Average and mode overviews, factors 2 and 5 | `gdaladdo` | Recorded, [raster-go/overview tests](https://github.com/solomonsealed/raster-go/tree/f74a666761e49bc6cbf11f19402fdb10ee5a4aa3/overview) | Average within float32 rounding (1e-4), mode identical |
 | Copernicus DEM tiles through `cogsrc` and `source.Raster` into a 25 m layer, in both zones holding the ground beside a strip edge: one in the Alps, one at 70°N, where cells are 3" by 1" | `gdalwarp -r bilinear -et 0` | Recorded, on crops of the tiles; live, `UTM_LIVE` | 70°N: mean difference 0.0002 m, standard deviation 0.0015 m. Alps: mean 0.002 m, standard deviation 0.22 m: see below |
+| NOAA's grid-registered ETOPO1 ice surface in all 62 zones, sampled through `Update` and pinned snapshot readback at 100 m | GDAL 3.13.4 bilinear warp, PROJ 9.8.1 | Opt-in [public ETOPO1 comparison](public-etopo1.md) | 396,800 populated cells, zero mask mismatches, max difference 0.0094 m, RMS 0.00078 m |
 | A Go-written repository, across every kind of boundary, including overviews and a time series | icechunk-python, xarray, rioxarray, with PROJ deciding where cells are | Live, `UTM_PYTHON` | 45 windows, 1.55 million cells within the storage step |
 | icechunk-python committing on top, and Go reading that and writing on top of it | icechunk-python | Live, `UTM_PYTHON` | Passes |
 | CTrees' public biomass across the 20\|21 strip edge | Its Icechunk repository on S3 | Live, `UTM_LIVE` | Passes: see below |
@@ -48,6 +49,7 @@ UTM_PYTHON=$PWD/.venv/bin/python go test ./consistency/ -run StandardReaders -v
 UTM_LIVE=1 go test ./consistency/ -run CTrees -v     # reads s3://ctrees-agb-100m-global
 UTM_LIVE=1 go test ./consistency/ -run Copernicus -v # reads Copernicus DEM tiles over HTTPS
 UTM_3DEP_DIR=/path/to/scratch go test ./consistency/ -run Public3DEP -v # pinned tile and local PDAL reference
+UTM_ETOPO1_DIR=/path/to/probe go test ./consistency/ -run PublicETOPO1 -v # NOAA file and independent GDAL windows
 UTM_GDAL=1 go test ./consistency/ -run GDAL -v       # needs GDAL 3.13 or later on the PATH
 ```
 
@@ -84,5 +86,7 @@ and NAVD88 to EGM2008 changes heights by −1.09 to +0.03 m.
 ## Not checked yet
 
 - GDAL 3.14's Icechunk driver as released: CI runs the nightly build until then.
-- Opening a repository written by `utm`, the Rust build, which isn't public yet.
+- Opening a repository written by the historical Rust `utm` build. The approved
+  [independent ETOPO1 comparison](public-etopo1.md) supplies the substitute
+  reference. The historical migration remains unverified.
 - Real R2 and workerd: everything ran on local disk, in memory, or in Node.
