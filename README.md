@@ -273,9 +273,9 @@ and refusal when the target gained its own commit. For a manual rehearsal, use
 separate temporary directories with `storage.NewLocal` for both repositories.
 
 Landing a scratch branch inside one repository requires a conditional reset
-against the recorded `main` snapshot. The pinned Icechunk release predates
-`ResetBranchFrom`. Keep scratch-branch landing pending until a compatible tag
-is available. [Promotion follow-up](https://github.com/solomonsealed/icechunk-utm/issues/18)
+against the recorded `main` snapshot. Icechunk v0.3.0 exposes
+`ResetBranchFrom`. The UTM workflow still needs to retain the fork snapshot
+and check scratch ancestry before the reset. [Promotion follow-up](https://github.com/solomonsealed/icechunk-utm/issues/18)
 
 ## What it costs
 
@@ -299,7 +299,7 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 | Other datum shifts | geozarr-go shifts from NAD83(2011) and the ITRF and WGS 84 realizations only | A source in another frame, such as NAD83 (1986) or ETRS89, is refused. Pre-transform it with PROJ or PDAL, and pass `AssumeFrame` |
 | Shards | Coordinates in a shard aren't chunk coordinates in Icechunk, and the rebuild relies on those | Frozen layers only, if ever |
 | Overviews above 1 km | A global layer belongs in another grid | `utm` plans HEALPix |
-| Landing a scratch branch on `main` only if `main` hasn't moved | icechunk-go's `ResetBranch` doesn't check where the branch is | A `ResetBranch` that takes the snapshot the branch must be at, as upstream's `reset_branch` takes `from_snapshot_id` |
+| Landing a scratch branch on `main` only if `main` hasn't moved | UTM needs to record and validate the fork snapshot | Use `ResetBranchFrom` from icechunk-go v0.3.0 after checking scratch ancestry |
 
 Other things to know:
 
