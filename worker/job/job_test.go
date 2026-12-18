@@ -38,6 +38,8 @@ func TestValidate(t *testing.T) {
 	ok := []string{
 		layerJob,
 		`{"id": "a.b_c-1", "layer": {"name": "t", "data_type": "int16", "fill": -32768, "native": "100m", "zones": ["32", "upsn"]}}`,
+		`{"id": "x", "layer": {"name": "t", "data_type": "int64", "fill": -9223372036854775808, "native": "100m"}}`,
+		`{"id": "x", "layer": {"name": "t", "data_type": "uint64", "fill": 18446744073709549568, "native": "100m"}}`,
 		`{"id": "u", "update": {"layer": "surface", "merge": "add", "source": {"plane": {"box": ` + seamBox + `, "value": 1}}}}`,
 		`{"id": "u", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "p", "variable": "dem", "kernel": "mode"}}}}`,
 	}
@@ -54,6 +56,8 @@ func TestValidate(t *testing.T) {
 		`{"id": "x", "layer": {"name": "s", "data_type": "float32", "native": "3m"}}`:                                        "layer",
 		`{"id": "x", "layer": {"name": "s", "data_type": "float32", "native": "25m", "zones": ["99"]}}`:                      "layer",
 		`{"id": "x", "layer": {"name": "s", "data_type": "int8", "fill": 300, "native": "25m"}}`:                             "fill",
+		`{"id": "x", "layer": {"name": "s", "data_type": "int64", "fill": 9223372036854775808, "native": "25m"}}`:            "fill",
+		`{"id": "x", "layer": {"name": "s", "data_type": "uint64", "fill": 18446744073709551616, "native": "25m"}}`:          "fill",
 		`{"id": "x", "update": {"source": {"plane": {"box": [0, 0, 1, 1]}}}}`:                                                "no layer",
 		`{"id": "x", "update": {"layer": "s", "merge": "mul", "source": {"plane": {"box": [0, 0, 1, 1]}}}}`:                  "merge",
 		`{"id": "x", "update": {"layer": "s", "source": {}}}`:                                                                "exactly one source",

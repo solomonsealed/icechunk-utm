@@ -175,6 +175,15 @@ func fillValue(dataType string, v float64) (any, error) {
 		}
 		return w, nil
 	}
+	// A conversion past a type's range gives what the platform gives. For the
+	// 64-bit types that can convert back to v: on js/wasm, where the Worker
+	// runs, int64(2^63) is 2^63 - 1, which is 2^63 as a float64. Their bounds
+	// are powers of two, which a float64 holds exactly.
+	switch {
+	case dataType == "int64" && !(v >= -0x1p63 && v < 0x1p63),
+		dataType == "uint64" && !(v >= 0 && v < 0x1p64):
+		return nil, fmt.Errorf("fill %v isn't a %s", v, dataType)
+	}
 	switch dataType {
 	case "int8":
 		return exact(int8(v), float64(int8(v)))
