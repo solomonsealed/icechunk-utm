@@ -76,6 +76,59 @@ configured limit, it returns an error. A bounded catalog sample can wrap
 the router's `CoverageAt` to intersect the covered footprints with the
 chosen scope, keeping the full router for `Fill` and its source halo.
 
+## Downloaded catalog files
+
+For a local ingest of the downloaded public tiles, retain the original
+catalog JSONL and the finalized `downloads.jsonl` alongside the `tiles/`
+directory. Each downloads row records the exact original catalog `key`,
+`size`, and `etag`, and the lowercase `sha256` of the completed TIFF.
+`ReadDownloads` requires the exact downloads manifest SHA-256 and one row
+for every catalog key in catalog order. Use both manifest digests in the
+ingest lock, together with the absolute tiles directory, frame, sampling
+policy, grid version and output layout.
+
+```go
+downloads, err := glo30.ReadDownloads(downloadManifest, downloadsSHA256, catalog)
+if err != nil {
+    return err
+}
+local, err := glo30.NewLocalRouter(ctx, catalog, downloads, tilesDirectory,
+    &glo30.LocalOptions{MaxOpenFiles: 4, MaxVerifyBytes: downloads.SourceBytes()})
+if err != nil {
+    return err
+}
+defer local.Close()
+if err := local.CheckFiles(ctx); err != nil {
+    return err
+}
+// Supply local as the Source in the locked DB.Ingest patch.
+```
+
+`CheckFiles` is a metadata-only preflight of the regular files and exact
+sizes beneath the confined tiles root. The router opens TIFFs only for the
+selected sampling windows. Before first use of each file, it streams its
+complete SHA-256 with a bounded reusable buffer and records the verified
+file identity. Subsequent reads use finite local byte ranges, with TIFF
+metadata retained by the same bounded raster cache. Verification results
+survive metadata-cache eviction for the lifetime of the router. No network
+client is needed. `MaxOpenFiles` bounds concurrently open TIFF descriptors
+for both hashes and range reads; the default is four. `MaxWindows`,
+`CacheTiles` and `MaxTilesPerWindow` retain their usual meanings. The optional
+`MaxVerifyBytes`, `MaxRangeReads` and `MaxRangeBytes` reserve the chosen
+cumulative budgets before reading. `Stats` reports unique successfully
+verified files, verified bytes and reserved verification/range work.
+
+Keep downloaded files read-only during ingest. Each sampling lease and each
+range descriptor check the verified file identity, size and modification
+time, including when the TIFF reader can serve a cached prefix. Ordinary
+modification, truncation or path replacement stops the ingest. The file
+generation checks assume that concurrent writers cannot deliberately
+change bytes while preserving its identity, size and timestamp. A fresh
+router verifies each file it needs again, including on restart with the
+same manifests. Completed zone commits still skip through the existing
+ingest lock; the unfinished zones revalidate their needed source files.
+Close the local router after all sampling completes.
+
 ## Verification
 
 Offline race tests exercise real polar-shaped COGs served by a local TLS
@@ -84,6 +137,34 @@ opens, missing/changed expected objects, request and window slot limits,
 cancellation, and retry. Geometry tests cover the UTM strip and latitude
 bands, both sides of the antimeridian and the polar caps, independent
 sampling of projected polar footprints, and a full ring of 360 polar tiles.
+
+Local-file tests exercise actual-shaped COGs under a scratch tiles root with
+spaces in its path. They verify strict manifest agreement, metadata-only
+preflight, bounded descriptor/range/hash work, cancellation, cache eviction
+with one hash per file per run, size/hash changes, file replacement and
+confined paths. A local-file version of the mixed-band ingest rehearsal
+commits zone 31, interrupts UPS South, and rejects a same-size altered file
+on restart before that zone can commit. After restoration it resumes the
+pending zone and repeats idempotently. Both runs verified two files exactly
+once (1,374,262 bytes each); the first made 16 local ranges for 75,950 bytes,
+and the resumed run made 21 local ranges for 87,738 bytes. Pinned readback
+of 144 cells per zone matched the analytic plane within 0.000012 m and
+0.000013 m. The source path, catalog and downloads manifest are included in
+the local ingest lock.
+
+The full local-file polar proof uses 92 synthetic 3600×360 COGs, each with
+1024-pixel blocks, and sets the verification budget to the exact sum of
+their sizes. It filled all 1,000,000 cells of a native UPS chunk in about
+113 seconds. All 92 files were verified once (3,887,276 bytes), including
+across raster-cache eviction, and the fill made 6,319 local range reads
+for 75,693,631 bytes. A further near-pole sample succeeded with the already
+exhausted verification budget. These timings and read counts use constant
+compressed synthetic files. Reproduce this local-only opt-in check with:
+
+```sh
+GOWORK=off UTM_GLO30_POLAR_TEST=1 \
+  go test ./source/glo30 -run '^TestLocalPolarNativeChunk$' -count=1 -v -timeout 15m
+```
 
 The local mixed-band ingest test serves actual-shaped synthetic COGs at the
 80° S seam (five-arcsecond and three-arcsecond longitude spacing). It clips

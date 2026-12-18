@@ -1,0 +1,361 @@
+package glo30
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/solomonsealed/geozarr-go/cogsrc"
+	"github.com/solomonsealed/icechunk-utm/source"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+// LocalOptions bounds local-file ingest. Zero takes the same sampling
+// defaults as Options. MaxOpenFiles additionally bounds all concurrently
+// open TIFF descriptors, including during streaming SHA-256 verification.
+// The cumulative budgets are optional (zero means unlimited) and reserve
+// bytes/reads before the actual file I/O, including failed attempts.
+type LocalOptions struct {
+	MaxTilesPerWindow int // default 512
+	MaxWindows        int // default 2
+	CacheTiles        int // default 32, metadata only
+	MaxOpenFiles      int // default 4
+	MaxVerifyBytes    uint64
+	MaxRangeReads     uint64
+	MaxRangeBytes     uint64
+}
+
+// LocalStats reports this router's verification and range-read work.
+// VerifiedTiles and VerifiedBytes count successful, unique SHA-256 checks.
+// VerifyBytes counts reserved bytes for hashing, including failed attempts.
+// RangeReads and RangeBytes count reserved read operations and bytes. Each
+// ordinary out-of-range EOF response consumes no actual read budget.
+type LocalStats struct {
+	VerifiedTiles int
+	VerifiedBytes uint64
+	VerifyBytes   uint64
+	RangeReads    uint64
+	RangeBytes    uint64
+}
+
+// LocalRouter is a catalog-backed Source over a completed downloads
+// directory. It uses the same sparse windows and mixed-band sampler as the
+// HTTPS router, with the original download manifest as an additional lock.
+// Keep the downloaded files read-only for the entire ingest. Close the
+// router after all its window leases and reads are complete.
+type LocalRouter struct {
+	*Router
+	files     *localFiles
+	directory string
+}
+
+var _ source.Source = (*LocalRouter)(nil)
+
+// NewLocalRouter opens the tiles directory and builds the routing index.
+// Individual COGs remain unopened until needed. Use CheckFiles before a
+// full job to check that all downloaded paths and sizes are present. On the
+// first use of a tile, verify its SHA-256 by streaming its exact bytes. Later
+// opens reuse the verified file identity, including after metadata eviction.
+func NewLocalRouter(ctx context.Context, c *Catalog, d *Downloads, tilesRoot string, opts *LocalOptions) (*LocalRouter, error) {
+	if c == nil || c.Len() == 0 || d == nil || d.CatalogSHA256() != c.SHA256() || d.Len() != c.Len() || d.SourceBytes() != c.SourceBytes() {
+		return nil, fmt.Errorf("glo30: downloads manifest must agree with the full validated catalog")
+	}
+	if tilesRoot == "" {
+		return nil, fmt.Errorf("glo30: a local tiles directory is required")
+	}
+	var o LocalOptions
+	if opts != nil {
+		o = *opts
+	}
+	if o.MaxOpenFiles < 0 || o.MaxTilesPerWindow < 0 || o.MaxWindows < 0 || o.CacheTiles < 0 {
+		return nil, fmt.Errorf("glo30: local resource limits must be positive or zero for defaults")
+	}
+	if o.MaxOpenFiles == 0 {
+		o.MaxOpenFiles = 4
+	}
+	directory, err := filepath.Abs(tilesRoot)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, err
+	}
+	files := &localFiles{root: root, downloads: d, opts: o, slots: make(chan struct{}, o.MaxOpenFiles), verified: make(map[string]os.FileInfo)}
+	files.verifyBuffers.New = func() any { return make([]byte, 1<<20) }
+	r, err := newRouter(ctx, c, o.MaxTilesPerWindow, o.MaxWindows, o.CacheTiles, files.open)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	r.checkTile = files.checkPath
+	return &LocalRouter{Router: r, files: files, directory: directory}, nil
+}
+
+// Directory returns the absolute tiles directory for the local ingest lock.
+func (r *LocalRouter) Directory() string { return r.directory }
+
+// Close releases the confined directory handle after the job completes.
+func (r *LocalRouter) Close() error { return r.files.root.Close() }
+
+// Stats returns a concurrent-safe snapshot of this router's local I/O.
+func (r *LocalRouter) Stats() LocalStats {
+	r.files.mu.Lock()
+	defer r.files.mu.Unlock()
+	return r.files.stats
+}
+
+// CheckFiles performs a metadata-only preflight of every locked object. It
+// accepts regular files of the exact catalog size inside the tiles root.
+// SHA-256 verification is still required lazily on first data use.
+func (r *LocalRouter) CheckFiles(ctx context.Context) error {
+	for _, t := range r.catalog.tiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := r.files.stat(t); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+type localFiles struct {
+	root          *os.Root
+	downloads     *Downloads
+	opts          LocalOptions
+	slots         chan struct{}
+	verifyBuffers sync.Pool
+
+	mu       sync.Mutex
+	verified map[string]os.FileInfo
+	stats    LocalStats
+}
+
+func (s *localFiles) open(ctx context.Context, t Tile) (*source.Raster, error) {
+	if err := s.verify(ctx, t); err != nil {
+		return nil, err
+	}
+	ds, err := cogsrc.Open(ctx, &localTileStore{files: s, tile: t}, t.Key, nil)
+	if err != nil {
+		return nil, err
+	}
+	frame := copernicusFrame()
+	return source.NewRaster(ctx, ds, cogsrc.DataName, &source.RasterOptions{Frame: &frame})
+}
+
+func checkSize(t Tile, info os.FileInfo) error {
+	if !info.Mode().IsRegular() || info.Size() != t.Size {
+		return fmt.Errorf("glo30: downloaded tile %q is not a regular file of %d bytes", t.Key, t.Size)
+	}
+	return nil
+}
+
+func (s *localFiles) stat(t Tile) (os.FileInfo, error) {
+	info, err := s.root.Stat(t.Key)
+	if err != nil {
+		return nil, fmt.Errorf("glo30: downloaded tile %q: %w", t.Key, err)
+	}
+	if err := checkSize(t, info); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// Comparing the same opened file, its size and modification time catches
+// ordinary changes and path replacements. Files must remain read-only:
+// metadata checks cannot authenticate deliberate same-size, same-time edits.
+func sameGeneration(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (s *localFiles) matchVerified(t Tile, info os.FileInfo) error {
+	s.mu.Lock()
+	verified := s.verified[t.Key]
+	s.mu.Unlock()
+	if verified == nil || !sameGeneration(verified, info) {
+		return fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest", t.Key)
+	}
+	return nil
+}
+
+// Check even cached rasters at the start and end of a lease: a small COG or
+// metadata block can be served by the TIFF reader's cached prefix without
+// making another Get. The local store separately checks actual range reads.
+func (s *localFiles) checkPath(ctx context.Context, t Tile) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := s.stat(t)
+	if err != nil {
+		return err
+	}
+	return s.matchVerified(t, info)
+}
+
+func (s *localFiles) withFile(ctx context.Context, t Tile, visit func(*os.File, os.FileInfo) error) error {
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := s.root.Open(t.Key)
+	if err != nil {
+		return fmt.Errorf("glo30: downloaded tile %q: %w", t.Key, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := checkSize(t, info); err != nil {
+		return err
+	}
+	return visit(f, info)
+}
+
+func fitsBudget(used, amount, limit uint64) bool {
+	return amount <= math.MaxUint64-used && (limit == 0 || used <= limit && amount <= limit-used)
+}
+
+// Router coalesces metadata opens for each tile, so a first verification is
+// shared by concurrent callers. A failed or canceled check does not mark the
+// file verified. An already-verified identity is never silently replaced.
+func (s *localFiles) verify(ctx context.Context, t Tile) error {
+	s.mu.Lock()
+	already := s.verified[t.Key] != nil
+	s.mu.Unlock()
+	if already {
+		return s.checkPath(ctx, t)
+	}
+	return s.withFile(ctx, t, func(f *os.File, before os.FileInfo) error {
+		s.mu.Lock()
+		if !fitsBudget(s.stats.VerifyBytes, uint64(t.Size), s.opts.MaxVerifyBytes) {
+			s.mu.Unlock()
+			return fmt.Errorf("glo30: local verification byte budget exceeded")
+		}
+		s.stats.VerifyBytes += uint64(t.Size)
+		s.mu.Unlock()
+		h := sha256.New()
+		// Hash a bounded stream using one reusable-size buffer per open
+		// descriptor. Check the actual byte count and file state afterwards.
+		buffer := s.verifyBuffers.Get().([]byte)
+		defer s.verifyBuffers.Put(buffer)
+		n, err := io.CopyBuffer(h, io.LimitReader(contextReader{ctx: ctx, r: f}, t.Size), buffer)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		want := s.downloads.files[t.Key]
+		if n != t.Size || !bytes.Equal(h.Sum(nil), want[:]) {
+			return fmt.Errorf("glo30: downloaded tile %q SHA-256 or size differs from manifest", t.Key)
+		}
+		after, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		pathInfo, err := s.stat(t)
+		if err != nil {
+			return err
+		}
+		if !sameGeneration(before, after) || !sameGeneration(after, pathInfo) {
+			return fmt.Errorf("glo30: downloaded tile %q changed during verification", t.Key)
+		}
+		s.mu.Lock()
+		s.verified[t.Key] = after
+		s.stats.VerifiedTiles++
+		s.stats.VerifiedBytes += uint64(t.Size)
+		s.mu.Unlock()
+		return nil
+	})
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+// localTileStore serves finite byte ranges for one already-verified TIFF. A
+// new descriptor per range keeps cached rasters free of open file handles.
+// It checks the same verified generation before and after every read.
+type localTileStore struct {
+	files *localFiles
+	tile  Tile
+}
+
+var _ zarr.Store = (*localTileStore)(nil)
+
+func (s *localTileStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	if key != s.tile.Key {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if r.Offset < 0 || r.Length <= 0 {
+		return nil, false, fmt.Errorf("glo30: expected a finite local COG byte range")
+	}
+	if r.Offset > s.tile.Size || r.Length > s.tile.Size-r.Offset {
+		return nil, true, &zarr.RangeError{Range: r, Size: s.tile.Size}
+	}
+	if r.Length > int64(math.MaxInt) {
+		return nil, false, fmt.Errorf("glo30: local range exceeds addressable memory")
+	}
+	var data []byte
+	err := s.files.withFile(ctx, s.tile, func(f *os.File, before os.FileInfo) error {
+		if err := s.files.matchVerified(s.tile, before); err != nil {
+			return err
+		}
+		s.files.mu.Lock()
+		stats := &s.files.stats
+		if !fitsBudget(stats.RangeReads, 1, s.files.opts.MaxRangeReads) || !fitsBudget(stats.RangeBytes, uint64(r.Length), s.files.opts.MaxRangeBytes) {
+			s.files.mu.Unlock()
+			return fmt.Errorf("glo30: local range read budget exceeded")
+		}
+		stats.RangeReads++
+		stats.RangeBytes += uint64(r.Length)
+		s.files.mu.Unlock()
+		data = make([]byte, int(r.Length))
+		n, err := f.ReadAt(data, r.Offset)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if n != len(data) {
+			return io.ErrUnexpectedEOF
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		after, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !sameGeneration(before, after) {
+			return fmt.Errorf("glo30: downloaded tile %q changed during range read", s.tile.Key)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}

@@ -51,13 +51,14 @@ type TileRaster struct {
 // is leased. Tile metadata is shared across active windows where possible.
 // Construct a new Router for a different catalog identity.
 type Router struct {
-	catalog  *Catalog
-	geometry geometry
-	endpoint *url.URL
-	client   *http.Client
-	windows  chan struct{}
-	maxTiles int
-	cacheMax int
+	catalog   *Catalog
+	geometry  geometry
+	endpoint  *url.URL
+	openTile  func(context.Context, Tile) (*source.Raster, error)
+	checkTile func(context.Context, Tile) error
+	windows   chan struct{}
+	maxTiles  int
+	cacheMax  int
 
 	mu      sync.Mutex
 	lru     list.List
@@ -87,17 +88,8 @@ func NewRouter(ctx context.Context, c *Catalog, opts *Options) (*Router, error) 
 	if opts != nil {
 		o = *opts
 	}
-	if o.MaxTilesPerWindow < 0 || o.MaxWindows < 0 || o.CacheTiles < 0 || o.MaxRequests < 0 {
+	if o.MaxRequests < 0 {
 		return nil, fmt.Errorf("glo30: resource limits must be positive or zero for defaults")
-	}
-	if o.MaxTilesPerWindow == 0 {
-		o.MaxTilesPerWindow = 512
-	}
-	if o.MaxWindows == 0 {
-		o.MaxWindows = 2
-	}
-	if o.CacheTiles == 0 {
-		o.CacheTiles = 32
 	}
 	if o.MaxRequests == 0 {
 		o.MaxRequests = 8
@@ -124,19 +116,55 @@ func NewRouter(ctx context.Context, c *Catalog, opts *Options) (*Router, error) 
 		Transport: &limitedTransport{base: transport, slots: make(chan struct{}, o.MaxRequests)},
 		Timeout:   timeout,
 	}
+	r, err := newRouter(ctx, c, o.MaxTilesPerWindow, o.MaxWindows, o.CacheTiles, func(ctx context.Context, t Tile) (*source.Raster, error) {
+		obj := coghttp.Object{URL: u.JoinPath(t.Key).String(), ETag: t.ETag, Size: t.Size}
+		frame := copernicusFrame()
+		return coghttp.Open(ctx, obj, client, &source.RasterOptions{Frame: &frame})
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.endpoint = u
+	return r, nil
+}
+
+// Both remote and local tile openers use the same routing index, metadata
+// cache, window leases and per-piece sampling limits.
+func newRouter(ctx context.Context, c *Catalog, maxTiles, maxWindows, cacheTiles int, open func(context.Context, Tile) (*source.Raster, error)) (*Router, error) {
+	if c == nil || c.Len() == 0 {
+		return nil, fmt.Errorf("glo30: a validated nonempty catalog is required")
+	}
+	if maxTiles < 0 || maxWindows < 0 || cacheTiles < 0 {
+		return nil, fmt.Errorf("glo30: resource limits must be positive or zero for defaults")
+	}
+	if maxTiles == 0 {
+		maxTiles = 512
+	}
+	if maxWindows == 0 {
+		maxWindows = 2
+	}
+	if cacheTiles == 0 {
+		cacheTiles = 32
+	}
 	g, err := indexCatalog(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return &Router{
-		catalog: c, geometry: g, endpoint: u, client: client,
-		windows: make(chan struct{}, o.MaxWindows), maxTiles: o.MaxTilesPerWindow, cacheMax: o.CacheTiles,
+		catalog: c, geometry: g, openTile: open,
+		windows: make(chan struct{}, maxWindows), maxTiles: maxTiles, cacheMax: cacheTiles,
 		cache: make(map[int]*list.Element), opening: make(map[int]*tileOpen),
 	}, nil
 }
 
-// Endpoint returns the router's HTTPS object directory for the ingest lock.
-func (r *Router) Endpoint() string { return r.endpoint.String() }
+// Endpoint returns the remote router's HTTPS object directory for the
+// ingest lock, or an empty string for a local-file router.
+func (r *Router) Endpoint() string {
+	if r.endpoint == nil {
+		return ""
+	}
+	return r.endpoint.String()
+}
 
 // WithWindow leases the required tile rasters, ordered by catalog key, while
 // visit may sample the window. Missing catalog entries lead to an empty or
@@ -170,11 +198,22 @@ func (r *Router) WithWindow(ctx context.Context, w space.Window, visit func([]Ti
 		}
 		tiles = append(tiles, TileRaster{Tile: r.catalog.tiles[id], Raster: v})
 	}
-	if err := ctx.Err(); err != nil {
+	if err := r.checkLease(ctx, tiles); err != nil {
 		return err
 	}
 	if err := visit(tiles); err != nil {
 		return err
+	}
+	return r.checkLease(ctx, tiles)
+}
+
+func (r *Router) checkLease(ctx context.Context, tiles []TileRaster) error {
+	if r.checkTile != nil {
+		for _, t := range tiles {
+			if err := r.checkTile(ctx, t.Tile); err != nil {
+				return err
+			}
+		}
 	}
 	return ctx.Err()
 }
@@ -221,9 +260,7 @@ func (r *Router) get(ctx context.Context, id int) (*source.Raster, error) {
 }
 
 func (r *Router) open(ctx context.Context, t Tile) (*source.Raster, error) {
-	obj := coghttp.Object{URL: r.endpoint.JoinPath(t.Key).String(), ETag: t.ETag, Size: t.Size}
-	frame := r.Frame()
-	v, err := coghttp.Open(ctx, obj, r.client, &source.RasterOptions{Frame: &frame})
+	v, err := r.openTile(ctx, t)
 	if err != nil {
 		return nil, fmt.Errorf("glo30: open locked tile %q: %w", t.Key, err)
 	}

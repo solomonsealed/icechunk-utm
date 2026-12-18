@@ -78,6 +78,10 @@ func (r *Router) CoverageAt(ctx context.Context, level space.Level) ([]space.Box
 // Frame describes Copernicus DEM heights. GLO-30 uses WGS 84 geographic
 // coordinates and EGM2008 orthometric elevations in metres.
 func (r *Router) Frame() space.Frame {
+	return copernicusFrame()
+}
+
+func copernicusFrame() space.Frame {
 	return space.Frame{Horizontal: space.WGS84, Vertical: "EGM2008"}
 }
 
