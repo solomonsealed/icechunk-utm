@@ -266,7 +266,7 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 		zones[i] = z.String()
 	}
 	want := map[string]any{
-		"name": layerName, "native": "25m", "vertical_datum": "EGM2008", "spatial_chunk": p.Manifest.ChunkCells,
+		"name": layerName, "native": "25m", "vertical_datum": "EGM2008", "spatial_chunk": p.chunkCells(),
 		"zones": zones, "variables": []map[string]any{{"name": layerName, "data_type": "float32", "units": "m", "aggregate": "mean"}},
 		"provenance": map[string]any{"glo30_plan_sha256": hash},
 	}
@@ -308,7 +308,7 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 			meta, err := zarr.ParseMetadata(n.ZarrMetadata)
 			rows, cols := (space.Layout{Zone: z, Level: lv}).Shape()
 			if err != nil || meta.DataType.String() != "float32" || !slices.Equal(meta.Shape, []uint64{rows, cols}) ||
-				!slices.Equal(meta.ChunkShape, []uint64{p.Manifest.ChunkCells, p.Manifest.ChunkCells}) || string(meta.FillValue) != `"NaN"` ||
+				!slices.Equal(meta.ChunkShape, []uint64{p.chunkCells(), p.chunkCells()}) || string(meta.FillValue) != `"NaN"` ||
 				meta.Attributes["units"] != "m" || len(meta.Codecs) != 2 || meta.Codecs[0].Name != "bytes" || meta.Codecs[1].Name != "blosc" {
 				return fmt.Errorf("existing array layout differs from the locked plan: %s/%s", path, lv)
 			}
@@ -327,7 +327,7 @@ func checkLayer(ctx context.Context, db *utmdb.DB, p *ingestPlan, hash string, c
 
 func lockedLayer(p *ingestPlan, hash string) utmdb.Layer {
 	return utmdb.Layer{Name: layerName, DataType: "float32", Units: "m", Native: space.M25,
-		SpatialChunk: p.Manifest.ChunkCells, VerticalDatum: "EGM2008", Zones: p.Zones,
+		SpatialChunk: p.chunkCells(), VerticalDatum: "EGM2008", Zones: p.Zones,
 		Aggregate: utmdb.Mean, Compressors: []zarr.CodecSpec{zarr.Blosc("zstd", 5, "shuffle")},
 		Provenance: map[string]any{"glo30_plan_sha256": hash}}
 }
@@ -368,6 +368,7 @@ func nativeProgress(res *utmdb.IngestResult) *ingestProgress {
 }
 
 type runResult struct {
+	Remote            *remoteUsage      `json:"remote,omitempty"`
 	PlanSHA256        string            `json:"plan_sha256"`
 	Ingest            *ingestProgress   `json:"ingest,omitempty"`
 	Overview          *overviewProgress `json:"overview,omitempty"`
@@ -390,7 +391,7 @@ func executeLocal(ctx context.Context, path string, p *ingestPlan, lock []byte, 
 	if err := exactPlan(p, &approved); err != nil {
 		return nil, err
 	}
-	actual, err := buildPlan(ctx, src, p.Manifest, p.ManifestSHA256, p.Limits)
+	actual, err := replan(ctx, src, p)
 	if err != nil {
 		return nil, err
 	}
