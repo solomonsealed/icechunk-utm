@@ -383,6 +383,39 @@ func TestIngestByZoneSubsets(t *testing.T) {
 	}
 }
 
+func TestLegacyPartialIngestTag(t *testing.T) {
+	db := newIngestDB(t, storage.NewMemory(nil))
+	lock := []byte(`{"files":[]}`)
+	const tag = "ingest/test/2026-12-18"
+	p := Patch{Layer: "surface", Source: newTracked(always)}
+	if _, err := db.Ingest(ctx, p, &IngestOptions{Source: "test", Lock: lock, Zones: []space.Zone{32}, Tag: tag}); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := db.repo.LookupBranch(ctx, db.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Before #92 the first subset created a completion tag.
+	if err := db.repo.CreateTag(ctx, tag, partial); err != nil {
+		t.Fatal(err)
+	}
+	before := commits(t, db)
+	if _, err := db.Ingest(ctx, p, &IngestOptions{Source: "test", Lock: lock, Tag: tag}); !errors.Is(err, icechunk.ErrAlreadyExists) {
+		t.Fatalf("legacy partial tag: %v, want ErrAlreadyExists", err)
+	}
+	if got := commits(t, db); got != before {
+		t.Fatalf("conflicting tag made %d commits before returning an error", got-before)
+	}
+	const replacement = tag + "-complete"
+	res, err := db.Ingest(ctx, p, &IngestOptions{Source: "test", Lock: lock, Tag: replacement})
+	if err != nil || res.Tag != replacement || len(res.Snapshots) != 2 || res.Remaining != nil {
+		t.Fatalf("retry with a new tag: %+v, %v", res, err)
+	}
+	if got, err := db.repo.LookupTag(ctx, tag); err != nil || got != partial {
+		t.Errorf("legacy tag changed: %v, %v", got, err)
+	}
+}
+
 // Zones go a few at once, each its own commit.
 func TestIngestZonesAtOnce(t *testing.T) {
 	db := newIngestDB(t, storage.NewMemory(nil))
