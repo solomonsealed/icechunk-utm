@@ -6,8 +6,8 @@ github.com/solomonsealed/copc-go v0.1.0 h1:BdMgipyMIBZGERYJzw2IxNFHLirGXM8l0Vu77
 github.com/solomonsealed/copc-go v0.1.0/go.mod h1:DiiNKQXMx8ovPxj4fVEVwaXqZ5dQgnkm2r9ATi1+GAQ=
 github.com/solomonsealed/geotiff-go v0.1.0 h1:vIQ4ZHOedNrRr2hYjdH5k2nIdg9s83RqBak9HOmAiY0=
 github.com/solomonsealed/geotiff-go v0.1.0/go.mod h1:czBd9MjmMlt8nyj5lmN+AfwKhw/uFjm71Xv5ga4xBwM=
-github.com/solomonsealed/geozarr-go v0.0.0-20261217164859-613c0a23c84a h1:Hkw9sbwX94295cMcZ7t7HEiTT6ntAlKJXMzp9AWSz2M=
-github.com/solomonsealed/geozarr-go v0.0.0-20261217164859-613c0a23c84a/go.mod h1:4CyWXYEruFRjZiwssDi61prUBAeoqrDo0ygMITtKrBw=
+github.com/solomonsealed/geozarr-go v0.1.0 h1:FA5GRIcZVZ7DO+EhNVpIJ8oZ+N+T/VZRuHIOsfA0z90=
+github.com/solomonsealed/geozarr-go v0.1.0/go.mod h1:RzWR9wZxeHIGWu8sdDcqyzlNc8jYL0/PIYvEkNNQU0E=
 github.com/solomonsealed/icechunk-go v0.3.0 h1:pVwRHqR7d+pLMktek7WuuVieUkrSP38nazjllPBBGso=
 github.com/solomonsealed/icechunk-go v0.3.0/go.mod h1:gas2aFwguiPlSSxvOX8uzHU5Q78iouy5Cw0Q74swCzs=
 github.com/solomonsealed/raster-go v0.0.0-20261218024801-f74a666761e4 h1:85yr1GDtRRj5CvE6bZlVX1Rvt7Xq7joxmGJEG48pajk=
