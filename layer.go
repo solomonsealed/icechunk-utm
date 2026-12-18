@@ -214,6 +214,19 @@ func resampling(a Aggregate) string {
 	return string(a)
 }
 
+// groupResampling is the multiscales resampling_method of a layer's group in a
+// zone: the aggregate its variables share, or "" if they differ. The convention
+// has no per-variable method, and the group's is the default for every array
+// under it. Each variable's aggregate is in the layer's utm:layer.
+func groupResampling(vars []Variable) string {
+	for _, v := range vars[1:] {
+		if v.Aggregate != vars[0].Aggregate {
+			return ""
+		}
+	}
+	return resampling(vars[0].Aggregate)
+}
+
 // CreateLayer makes a layer's groups and arrays in every zone it uses, in one
 // commit of its own.
 func (db *DB) CreateLayer(ctx context.Context, l Layer) error {
@@ -307,8 +320,9 @@ func (db *DB) CreateLayer(ctx context.Context, l Layer) error {
 		dimNames = append(dimNames, d.Name)
 	}
 	dimNames = append(dimNames, "y", "x")
+	method := groupResampling(vars)
 	for _, z := range zones {
-		attrs, err := pyramidAttrs(z, levels, resampling(vars[0].Aggregate))
+		attrs, err := pyramidAttrs(z, levels, method)
 		if err != nil {
 			return err
 		}

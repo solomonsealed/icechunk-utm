@@ -78,6 +78,11 @@ sources/<source>/<hash>.lock.json   a lock an ingest read: <hash> is the hex SHA
   `spatial:registration` `pixel`, and CF's `units`, `long_name`, `scale_factor`,
   `add_offset` and `_FillValue` (integers as themselves, floats as xarray reads them
   from Zarr v3: base64 of a little-endian float64, none for NaN).
+- **Resampling method:** the `multiscales` of a layer's group in a zone has a
+  `resampling_method` only when every variable of the layer has the same aggregate:
+  `average` for `mean`, `mode` or `sum`. The convention has no method per variable,
+  so a layer whose variables differ has none there. Each variable's aggregate is in
+  `utm:layer`.
 - **Declarations keep the colon:** `"name": "proj:"` and `"name": "spatial:"`, as
   rioxarray and GDAL write them. rioxarray matches by name: upstream's v0.1 names
   give `rio.crs` of `None` and an identity transform, with no error. GDAL matches by

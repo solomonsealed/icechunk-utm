@@ -1,7 +1,9 @@
 package utmdb
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"testing"
@@ -235,6 +237,78 @@ func TestOverviewsThroughMultiscales(t *testing.T) {
 			if math.Abs(vals[r*cols+c]-surface(lon, lat)) > 0.02 {
 				t.Fatalf("at %g, %g: %g, want %g", lon, lat, vals[r*cols+c], surface(lon, lat))
 			}
+		}
+	}
+}
+
+// A multiscales resampling_method on a layer's group is the default for every
+// array under it, so a layer has one only when all its variables share an
+// aggregate. Each variable's own aggregate is in the layer's utm:layer.
+func TestMultiscalesResamplingMethod(t *testing.T) {
+	db := newDB(t)
+	zones := []space.Zone{33}
+	for _, c := range []struct {
+		layer Layer
+		// method is the group's resampling_method, "" for none.
+		method     string
+		aggregates map[string]string
+	}{
+		{Layer{Name: "dem", DataType: "float32", Native: space.M25, Zones: zones,
+			Extra: []Variable{{Name: "class", DataType: "uint8", Fill: uint8(255), Aggregate: Mode}}},
+			"", map[string]string{"dem": "mean", "class": "mode"}},
+		{Layer{Name: "lidar", DataType: "float32", Native: space.M25, Zones: zones,
+			Extra: []Variable{{Name: "count", DataType: "uint16", Fill: uint16(0), Aggregate: Sum}}},
+			"", map[string]string{"lidar": "mean", "count": "sum"}},
+		{Layer{Name: "plain", DataType: "float32", Native: space.M25, Zones: zones,
+			Extra: []Variable{{Name: "spread", DataType: "float32"}}},
+			"average", map[string]string{"plain": "mean", "spread": "mean"}},
+		{Layer{Name: "cover", DataType: "uint8", Fill: uint8(0), Aggregate: Mode, Native: space.M25, Zones: zones},
+			"mode", map[string]string{"cover": "mode"}},
+	} {
+		name := c.layer.Name
+		if err := db.CreateLayer(ctx, c.layer); err != nil {
+			t.Fatal(err)
+		}
+		s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		attrs, err := s.Attributes("/33/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms, err := geozarr.ReadMultiscales(attrs)
+		if err != nil || ms == nil {
+			t.Fatalf("%s: multiscales %v, %v", name, ms, err)
+		}
+		_, has := attrs["multiscales"].(map[string]any)["resampling_method"]
+		if ms.ResamplingMethod != c.method || has != (c.method != "") {
+			t.Errorf("%s: resampling_method %q (present %v), want %q", name, ms.ResamplingMethod, has, c.method)
+		}
+
+		layer, err := s.Attributes("/layers/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(layer[layerAttr])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored struct {
+			Variables []struct {
+				Name      string `json:"name"`
+				Aggregate string `json:"aggregate"`
+			} `json:"variables"`
+		}
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, v := range stored.Variables {
+			got[v.Name] = v.Aggregate
+		}
+		if !maps.Equal(got, c.aggregates) {
+			t.Errorf("%s: the aggregates in %s are %v, want %v", name, layerAttr, got, c.aggregates)
 		}
 	}
 }

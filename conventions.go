@@ -66,7 +66,8 @@ func levelAttrs(l space.Layout) map[string]any {
 }
 
 // pyramidAttrs are the attributes of a layer's group in a zone: its pyramid,
-// and the georeferencing its levels share.
+// and the georeferencing its levels share. The pyramid has no resampling_method
+// if method is "".
 func pyramidAttrs(z space.Zone, levels []space.Level, method string) (map[string]any, error) {
 	layout := make([]any, len(levels))
 	for i, lv := range levels {
@@ -84,8 +85,11 @@ func pyramidAttrs(z space.Zone, levels []space.Level, method string) (map[string
 		e.Set("spatial:shape", []any{int64(rows), int64(cols)})
 		layout[i] = e
 	}
-	attrs, err := geozarr.MultiscalesConvention.InsertAttrs(nil,
-		geozarr.NewAttrs("multiscales", geozarr.NewAttrs("layout", layout, "resampling_method", method)), "", false)
+	ms := geozarr.NewAttrs("layout", layout)
+	if method != "" {
+		ms.Set("resampling_method", method)
+	}
+	attrs, err := geozarr.MultiscalesConvention.InsertAttrs(nil, geozarr.NewAttrs("multiscales", ms), "", false)
 	if err != nil {
 		return nil, err
 	}
