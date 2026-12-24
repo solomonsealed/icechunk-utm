@@ -267,6 +267,19 @@ func TestIcechunkSource(t *testing.T) {
 	if !Permanent(err) {
 		t.Errorf("missing ref: %v, want a permanent error", err)
 	}
+
+	// Grid62's arrays need its own reader, so they are no source either.
+	w, _ = repo.WritableSession(ctx, "main")
+	if err := w.SetMetadata(ctx, "/", []byte(`{"zarr_format":3,"node_type":"group","attributes":{"grid62:version":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(ctx, "grid62", nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Run(ctx, parse(t, `{"id": "ic-4", "update": {"layer": "surface", "source": {"icechunk": {"prefix": "sources/patch-1", "variable": "dem"}}}}`))
+	if !Permanent(err) || !strings.Contains(err.Error(), "Grid62") {
+		t.Errorf("a Grid62 source: %v, want a permanent error that names it", err)
+	}
 }
 
 // The log follows a job from the queue to done, failed or dead.

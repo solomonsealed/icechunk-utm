@@ -44,6 +44,7 @@ import (
 	icechunk "github.com/solomonsealed/icechunk-go"
 	utmdb "github.com/solomonsealed/icechunk-utm"
 	"github.com/solomonsealed/icechunk-utm/export"
+	"github.com/solomonsealed/icechunk-utm/internal/foreign"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
@@ -440,6 +441,9 @@ func openSource(ctx context.Context, loc, group, ref, variable string, opts *sou
 		}
 		s, err := repo.ReadonlySession(ctx, v)
 		if err != nil {
+			return nil, "", err
+		}
+		if err := foreign.Grid62(s); err != nil {
 			return nil, "", err
 		}
 		ds, err := icechunksrc.Open(ctx, s, group)

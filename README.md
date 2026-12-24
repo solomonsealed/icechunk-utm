@@ -73,6 +73,10 @@ There are no coordinate arrays, so `sel` on `x` and `y` doesn't work: use
 `rio.clip_box` or `isel`. Standard readers see one zone at a time. Only this library
 is seamless across zones.
 
+[Grid62](https://github.com/solomonsealed/Grid62) keeps the same grid with its own
+rules for sampling and overviews. Opening one of its repositories fails with
+`ErrNotGrid`, and an update refuses it as a source.
+
 From a shell:
 
 ```sh

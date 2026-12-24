@@ -22,6 +22,7 @@ import (
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/storage"
 	utmdb "github.com/solomonsealed/icechunk-utm"
+	"github.com/solomonsealed/icechunk-utm/internal/foreign"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
@@ -417,6 +418,9 @@ func (r *Runner) source(ctx context.Context, s Source) (utmdb.Source, string, er
 	sess, err := session(ctx, repo, ref)
 	if err != nil {
 		return nil, "", err
+	}
+	if err := foreign.Grid62(sess); err != nil {
+		return nil, "", fmt.Errorf("%w: source %q: %w", ErrInvalid, ic.Prefix, err)
 	}
 	ds, err := icechunksrc.Open(ctx, sess, ic.Path)
 	if err != nil {

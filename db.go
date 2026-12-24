@@ -21,12 +21,14 @@ import (
 
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/storage"
+	"github.com/solomonsealed/icechunk-utm/internal/foreign"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
 
 // Errors callers can test for with errors.Is.
 var (
-	// ErrNotGrid means a repository holds no grid, or one of another version.
+	// ErrNotGrid means a repository holds no grid, or one of another version
+	// or of Grid62.
 	ErrNotGrid = errors.New("utmdb: not a grid of this version")
 	// ErrNoLayer means a layer, variable or level doesn't exist.
 	ErrNoLayer = errors.New("utmdb: no such layer")
@@ -132,6 +134,9 @@ func Open(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*DB,
 }
 
 func checkGrid(s *icechunk.Session) error {
+	if err := foreign.Grid62(s); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotGrid, err)
+	}
 	attrs, err := s.Attributes("/")
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrNotGrid, err)
