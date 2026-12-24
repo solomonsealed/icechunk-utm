@@ -310,6 +310,21 @@ func TestIcechunkSource(t *testing.T) {
 		t.Errorf("read printed %q", out)
 	}
 	checkPieces(t, world, piece, polar, space.M100, nil)
+
+	// Grid62's arrays need its own reader, so they are no source either.
+	if w, err = repo.WritableSession(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetMetadata(ctx, "/", []byte(`{"zarr_format":3,"node_type":"group","attributes":{"grid62:version":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(ctx, "grid62", nil); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"update", world, "elevation", "-src", "file://" + srcDir, "-group", "dem", "-var", "dem"}
+	if err := run(ctx, args, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "Grid62") {
+		t.Errorf("a Grid62 source: %v", err)
+	}
 }
 
 func TestLocate(t *testing.T) {

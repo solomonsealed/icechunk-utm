@@ -131,6 +131,43 @@ func TestOpenReader(t *testing.T) {
 	}
 }
 
+// Grid62 keeps the same grid by other rules, so no way in may answer from its
+// repositories. A version from before stays open.
+func TestRefuseGrid62(t *testing.T) {
+	st := storage.NewMemory(nil)
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := icechunk.AtBranch("main")
+	own, err := db.Reader(ctx, main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := db.repo.WritableSession(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetMetadata(ctx, "/", fmt.Appendf(nil, `{"zarr_format":3,"node_type":"group","attributes":{"utm:grid":{"version":%d},"grid62:version":1}}`, space.GridVersion)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(ctx, "grid62", nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func() error{
+		"Open":       func() error { _, err := Open(ctx, st, nil); return err },
+		"OpenReader": func() error { _, err := OpenReader(ctx, st, nil, main); return err },
+		"DB.Reader":  func() error { _, err := db.Reader(ctx, main); return err },
+	} {
+		if err := open(); !errors.Is(err, ErrNotGrid) || !strings.Contains(err.Error(), "Grid62") {
+			t.Errorf("%s: got %v, want ErrNotGrid that names Grid62", name, err)
+		}
+	}
+	if _, err := db.Reader(ctx, icechunk.AtSnapshot(own.SnapshotID())); err != nil {
+		t.Errorf("the version before: %v", err)
+	}
+}
+
 func TestCreateSplitsManifests(t *testing.T) {
 	db := newDB(t)
 	cfg, err := db.repo.Config(ctx)

@@ -51,10 +51,14 @@ func OpenReader(ctx context.Context, st storage.Storage, opts *icechunk.Options,
 	return &Reader{s: s, layers: map[string]*layerInfo{}}, nil
 }
 
-// Reader opens a branch, tag or snapshot for reading.
+// Reader opens a branch, tag or snapshot for reading. The grid is checked at
+// that version, as OpenReader does.
 func (db *DB) Reader(ctx context.Context, v icechunk.Version) (*Reader, error) {
 	s, err := db.repo.ReadonlySession(ctx, v)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkGrid(s); err != nil {
 		return nil, err
 	}
 	return &Reader{s: s, layers: map[string]*layerInfo{}}, nil
