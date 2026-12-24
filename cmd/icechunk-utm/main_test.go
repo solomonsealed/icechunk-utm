@@ -311,7 +311,7 @@ func TestIcechunkSource(t *testing.T) {
 	}
 	checkPieces(t, world, piece, polar, space.M100, nil)
 
-	// Grid62's arrays need its own reader, so they are no source either.
+	// A Grid62 repository is refused as a source too.
 	if w, err = repo.WritableSession(ctx, "main"); err != nil {
 		t.Fatal(err)
 	}

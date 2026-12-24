@@ -75,7 +75,9 @@ is seamless across zones.
 
 [Grid62](https://github.com/solomonsealed/Grid62) keeps the same grid with its own
 rules for sampling and overviews. Opening one of its repositories fails with
-`ErrNotGrid`, and an update refuses it as a source.
+`ErrNotGrid`, and the `update` command and the [Worker](worker/README.md) refuse one
+as a source. In Go, `Update` and `Ingest` can't tell where a source comes from, so
+don't give them one from a Grid62 repository.
 
 From a shell:
 
