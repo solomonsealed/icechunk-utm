@@ -268,7 +268,7 @@ func TestIcechunkSource(t *testing.T) {
 		t.Errorf("missing ref: %v, want a permanent error", err)
 	}
 
-	// Grid62's arrays need its own reader, so they are no source either.
+	// A Grid62 repository is refused as a source too.
 	w, _ = repo.WritableSession(ctx, "main")
 	if err := w.SetMetadata(ctx, "/", []byte(`{"zarr_format":3,"node_type":"group","attributes":{"grid62:version":1}}`)); err != nil {
 		t.Fatal(err)
