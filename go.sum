@@ -2,10 +2,10 @@ github.com/google/flatbuffers v25.12.19+incompatible h1:haMV2JRRJCe1998HeW/p0X9U
 github.com/google/flatbuffers v25.12.19+incompatible/go.mod h1:1AeVuKshWv4vARoZatz6mlQ0JxURH0Kv5+zNeJKJCa8=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/solomonsealed/copc-go v0.1.0 h1:BdMgipyMIBZGERYJzw2IxNFHLirGXM8l0Vu77vn6oWg=
-github.com/solomonsealed/copc-go v0.1.0/go.mod h1:DiiNKQXMx8ovPxj4fVEVwaXqZ5dQgnkm2r9ATi1+GAQ=
-github.com/solomonsealed/geotiff-go v0.1.1 h1:4GGO1kmhEP7OPFmnYRHY6ptu59SO6+Kss6hUQDHEQYI=
-github.com/solomonsealed/geotiff-go v0.1.1/go.mod h1:czBd9MjmMlt8nyj5lmN+AfwKhw/uFjm71Xv5ga4xBwM=
+github.com/solomonsealed/copc-go v0.1.2 h1:gkvzkV95+QempFoR5sn+Z6LeAAW57FU8tuFuPlEOVU0=
+github.com/solomonsealed/copc-go v0.1.2/go.mod h1:xjcXvEP1P094Dpo910RuhL4Ho0hZLzl+EAijCKqUdVU=
+github.com/solomonsealed/geotiff-go v0.1.3 h1:4QRHK+/liMSF1V9+5RJp80DC51+89K6qxKg83Ixov08=
+github.com/solomonsealed/geotiff-go v0.1.3/go.mod h1:czBd9MjmMlt8nyj5lmN+AfwKhw/uFjm71Xv5ga4xBwM=
 github.com/solomonsealed/geozarr-go v0.1.0 h1:FA5GRIcZVZ7DO+EhNVpIJ8oZ+N+T/VZRuHIOsfA0z90=
 github.com/solomonsealed/geozarr-go v0.1.0/go.mod h1:RzWR9wZxeHIGWu8sdDcqyzlNc8jYL0/PIYvEkNNQU0E=
 github.com/solomonsealed/icechunk-go v0.3.0 h1:pVwRHqR7d+pLMktek7WuuVieUkrSP38nazjllPBBGso=
