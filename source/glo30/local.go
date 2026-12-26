@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/solomonsealed/geozarr-go/cogsrc"
@@ -151,8 +152,11 @@ func (s *localFiles) open(ctx context.Context, t Tile) (*source.Raster, error) {
 }
 
 func checkSize(t Tile, info os.FileInfo) error {
-	if !info.Mode().IsRegular() || info.Size() != t.Size {
-		return fmt.Errorf("glo30: downloaded tile %q is not a regular file of %d bytes", t.Key, t.Size)
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("glo30: downloaded tile %q is not a regular file", t.Key)
+	}
+	if info.Size() != t.Size {
+		return fmt.Errorf("glo30: downloaded tile %q has %d bytes, expected %d", t.Key, info.Size(), t.Size)
 	}
 	return nil
 }
@@ -171,16 +175,29 @@ func (s *localFiles) stat(t Tile) (os.FileInfo, error) {
 // Comparing the same opened file, its size and modification time catches
 // ordinary changes and path replacements. Files must remain read-only:
 // metadata checks cannot authenticate deliberate same-size, same-time edits.
-func sameGeneration(a, b os.FileInfo) bool {
-	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+func generationChanges(a, b os.FileInfo) string {
+	var changes []string
+	if !os.SameFile(a, b) {
+		changes = append(changes, "file identity")
+	}
+	if a.Size() != b.Size() {
+		changes = append(changes, fmt.Sprintf("size from %d to %d bytes", a.Size(), b.Size()))
+	}
+	if !a.ModTime().Equal(b.ModTime()) {
+		changes = append(changes, fmt.Sprintf("modification time from %s to %s", a.ModTime().UTC(), b.ModTime().UTC()))
+	}
+	return strings.Join(changes, ", ")
 }
 
-func (s *localFiles) matchVerified(t Tile, info os.FileInfo) error {
+func (s *localFiles) matchVerified(t Tile, info os.FileInfo, operation string) error {
 	s.mu.Lock()
 	verified := s.verified[t.Key]
 	s.mu.Unlock()
-	if verified == nil || !sameGeneration(verified, info) {
-		return fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest", t.Key)
+	if verified == nil {
+		return fmt.Errorf("glo30: no verified identity for downloaded tile %q (%s)", t.Key, operation)
+	}
+	if changes := generationChanges(verified, info); changes != "" {
+		return fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest (%s, %s)", t.Key, operation, changes)
 	}
 	return nil
 }
@@ -196,7 +213,7 @@ func (s *localFiles) checkPath(ctx context.Context, t Tile) error {
 	if err != nil {
 		return err
 	}
-	return s.matchVerified(t, info)
+	return s.matchVerified(t, info, "path check")
 }
 
 func (s *localFiles) withFile(ctx context.Context, t Tile, visit func(*os.File, os.FileInfo) error) error {
@@ -270,8 +287,11 @@ func (s *localFiles) verify(ctx context.Context, t Tile) error {
 		if err != nil {
 			return err
 		}
-		if !sameGeneration(before, after) || !sameGeneration(after, pathInfo) {
-			return fmt.Errorf("glo30: downloaded tile %q changed during verification", t.Key)
+		if changes := generationChanges(before, after); changes != "" {
+			return fmt.Errorf("glo30: downloaded tile %q changed during verification (open file, %s)", t.Key, changes)
+		}
+		if changes := generationChanges(after, pathInfo); changes != "" {
+			return fmt.Errorf("glo30: downloaded tile %q changed during verification (path check, %s)", t.Key, changes)
 		}
 		s.mu.Lock()
 		s.verified[t.Key] = after
@@ -322,7 +342,7 @@ func (s *localTileStore) Get(ctx context.Context, key string, r zarr.ByteRange) 
 	}
 	var data []byte
 	err := s.files.withFile(ctx, s.tile, func(f *os.File, before os.FileInfo) error {
-		if err := s.files.matchVerified(s.tile, before); err != nil {
+		if err := s.files.matchVerified(s.tile, before, "range open"); err != nil {
 			return err
 		}
 		s.files.mu.Lock()
@@ -349,8 +369,8 @@ func (s *localTileStore) Get(ctx context.Context, key string, r zarr.ByteRange) 
 		if err != nil {
 			return err
 		}
-		if !sameGeneration(before, after) {
-			return fmt.Errorf("glo30: downloaded tile %q changed during range read", s.tile.Key)
+		if changes := generationChanges(before, after); changes != "" {
+			return fmt.Errorf("glo30: downloaded tile %q changed during range read (%s)", s.tile.Key, changes)
 		}
 		return nil
 	})

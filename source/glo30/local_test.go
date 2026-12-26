@@ -171,8 +171,9 @@ func TestLocalRouterVerification(t *testing.T) {
 	if err := os.Chtimes(path, changed, changed); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.WithWindow(t.Context(), firstWindow, visit); err == nil || !strings.Contains(err.Error(), "changed during this ingest") {
-		t.Fatalf("cached raster accepted modified file: %v", err)
+	if err := r.WithWindow(t.Context(), firstWindow, visit); err == nil || !strings.Contains(err.Error(), "changed during this ingest") ||
+		!strings.Contains(err.Error(), "modification time") {
+		t.Fatalf("missing modification time diagnosis for cached raster: %v", err)
 	}
 	badRouter := open(opts)
 	if err := badRouter.CheckFiles(t.Context()); err != nil {
@@ -203,15 +204,25 @@ func TestLocalRouterVerification(t *testing.T) {
 	if err := os.Chtimes(path, verified.ModTime(), verified.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if err := badRouter.WithWindow(t.Context(), firstWindow, visit); err == nil || !strings.Contains(err.Error(), "changed during this ingest") {
-		t.Fatalf("accepted path replacement: %v", err)
+	before = badRouter.Stats()
+	if err := badRouter.WithWindow(t.Context(), firstWindow, visit); err == nil || !strings.Contains(err.Error(), "path check, file identity") {
+		t.Fatalf("missing path replacement diagnosis: %v", err)
+	}
+	store.files = badRouter.files
+	if _, ok, err := store.Get(t.Context(), first.Key, zarr.ByteRange{Offset: 0, Length: 8}); ok || err == nil ||
+		!strings.Contains(err.Error(), "range open, file identity") || badRouter.Stats() != before {
+		t.Fatalf("expected identity refusal before any further I/O, got %v, %+v", err, badRouter.Stats())
 	}
 
-	// A change during a metadata-only lease is checked on its way out.
+	// A new attempt hashes the replacement. Even a metadata-only lease
+	// checks for changes on its way out.
 	fresh := open(opts)
 	if err := fresh.WithWindow(t.Context(), firstWindow, func([]TileRaster) error {
+		if s := fresh.Stats(); s.VerifiedTiles != 1 || s.VerifyBytes != uint64(len(one)) {
+			t.Fatalf("retry skipped verification: %+v", s)
+		}
 		return os.Chtimes(path, changed, changed)
-	}); err == nil || !strings.Contains(err.Error(), "changed during this ingest") {
+	}); err == nil || !strings.Contains(err.Error(), "modification time") {
 		t.Fatalf("post-lease identity check missed modification: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
@@ -223,8 +234,9 @@ func TestLocalRouterVerification(t *testing.T) {
 	if err := os.WriteFile(path, one[:len(one)-1], 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := fresh.CheckFiles(t.Context()); err == nil {
-		t.Fatal("wrong-sized download accepted by preflight")
+	if err := fresh.CheckFiles(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d bytes, expected %d", len(one)-1, len(one))) {
+		t.Fatalf("missing size diagnosis at preflight: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

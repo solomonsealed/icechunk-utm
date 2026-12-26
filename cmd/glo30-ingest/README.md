@@ -288,6 +288,22 @@ completed run checks the lock, metadata and history, returning the same
 tags without opening any source TIFF. Same-size changes to files required
 by unfinished native zones are rejected when those tiles are first used.
 
+If a downloaded tile changes, save the error and the last committed zone
+record. A **path check** compares the current directory entry with the
+verified file. A **range open** checks the descriptor before reading bytes.
+The error names the differences in file identity, size or modification
+time. Older runners may report only that the file changed. Even an
+identical copy can have a different file identity.
+
+Keep the ingest stopped while checking the mount and excluding concurrent
+writers. Compare the tile's size and SHA-256 with its row in the locked
+`downloads.jsonl`. A match establishes only the contents at the time of
+that check. If the source history is uncertain, investigate before using
+the completed zones. Once the original inputs are trusted and stable,
+resume with the same binary, plan and command. A new process hashes each
+tile it needs again. If the failure recurs, check the filesystem's file
+identity and timestamp behavior before another attempt.
+
 Full runs write JSON progress records to stderr at every stage and zone
 transition and every 30 seconds. They include elapsed seconds, durable
 completed zone counts, active-zone candidate counts and upper bounds,
