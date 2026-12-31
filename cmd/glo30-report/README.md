@@ -51,8 +51,11 @@ The JSON records:
 The inspection verifies the current snapshot manifest tables and all referenced
 chunk locations and sizes, exact native refs preserved into the final snapshot,
 unique coordinates, parent overview chunk coverage, and candidate bounds. The
-full run's locked plan and complete ordered history are checked. Metadata is
-read locally, payload sizes are obtained by stat, and only the bounded sample
+full run's locked plan and complete ordered history are checked. An overview
+chunk may only be missing above stored chunks if they have too few valid cells
+to give it any, as at the edge of a zone. To find out, the command decodes the
+stored chunks below each missing one, which are 25 at most. Otherwise metadata
+is read locally, payload sizes are obtained by stat, and only the bounded sample
 windows decode chunk payloads. Historical retained objects that are not
 referenced by either selected snapshot are counted without decoding them.
 The report contains no source network requests. Without the optional direct

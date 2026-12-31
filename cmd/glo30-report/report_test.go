@@ -241,3 +241,79 @@ func TestFullCatalogCompletionEvidence(t *testing.T) {
 		t.Fatal("accepted wrong expected catalog digest")
 	}
 }
+
+// An overview chunk may be missing above a stored chunk that has too few valid
+// cells for a mean, and only there.
+func TestSparseOverview(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	db, err := utmdb.Create(ctx, storage.NewLocal(root), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zones := []space.Zone{32}
+	if err := db.CreateLayer(ctx, utmdb.Layer{Name: "dem", DataType: "float32", Units: "m", Native: space.M25, SpatialChunk: 250, VerticalDatum: "EGM2008", Zones: zones}); err != nil {
+		t.Fatal(err)
+	}
+	// A single cell at 9°E, and a square 1.1 km wide at 9.5°E.
+	l := space.Layout{Zone: 32, Level: space.M25}
+	x, y, err := l.Zone.CRS().Forward(9, 47)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, col, _ := l.CellOf(x, y)
+	x, y = l.CellCentre(row, col)
+	lon, lat, err := l.Zone.CRS().Inverse(x, y)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := source.Func{Vertical: "EGM2008", Box: space.Box{West: 8.99, South: 46.99, East: 9.52, North: 47.02}, At: func(e, n float64) (float64, bool) {
+		return 100, math.Abs(e-lon) < 1e-5 && math.Abs(n-lat) < 1e-5 || e > 9.5 && e < 9.515 && n > 47 && n < 47.01
+	}}
+	native, err := db.Ingest(ctx, utmdb.Patch{Layer: "dem", Source: src}, &utmdb.IngestOptions{Source: "sparse", Lock: []byte(`{}`), Zones: zones, Tag: "native"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const refused = "incomplete overview chunk coverage"
+	if _, err := inspect(ctx, root, "native", native.Tagged.String(), true, nil); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("a repository without overviews: %v", err)
+	}
+	final, err := db.RebuildOverviews(ctx, "dem", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := inspect(ctx, root, "native", final.Snapshot.String(), true, nil)
+	if err != nil {
+		t.Fatalf("a complete repository is refused: %v", err)
+	}
+	stored := r.Final.Zones[31].Levels
+	if stored[0].StoredChunks <= stored[1].StoredChunks || stored[1].StoredChunks == 0 {
+		t.Fatalf("want a native chunk without an overview, and one with: %+v", stored)
+	}
+	// Without any one of its overview chunks the repository isn't complete.
+	for _, lv := range space.M25.Overviews() {
+		s, err := db.Repository().WritableSession(ctx, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for entry, err := range s.ChunkRefs(ctx, nodePath(32, lv)) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteChunk(ctx, nodePath(32, lv), slices.Clone(entry.Coords)); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		id, err := s.Commit(ctx, "lose a chunk", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inspect(ctx, root, "native", id.String(), true, nil); err == nil || !strings.Contains(err.Error(), refused+" at /32/dem/"+lv.String()) {
+			t.Errorf("without a %s chunk: %v", lv, err)
+		}
+		if err := db.Repository().ResetBranch(ctx, "main", final.Snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

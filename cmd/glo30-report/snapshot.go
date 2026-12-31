@@ -9,7 +9,9 @@ import (
 	"slices"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
+	"github.com/solomonsealed/icechunk-go/icezarr"
 	"github.com/solomonsealed/icechunk-utm/space"
+	"github.com/solomonsealed/raster-go/overview"
 	zarr "github.com/solomonsealed/zarr-go"
 )
 
@@ -314,6 +316,36 @@ func inspectArray(ctx context.Context, s *icechunk.Session, n *icechunk.Node, lv
 	return stats, coords, nil
 }
 
+// hasOverview reports whether the stored chunks of an array give any overview
+// cell a value. A mean needs half of its block (SPEC.md, rule 5), so chunks
+// with little data may give none, and then the overview chunk above them isn't
+// stored either.
+func hasOverview(ctx context.Context, s *icechunk.Session, path string, chunks []uint64, factor int) (bool, error) {
+	a, err := icezarr.OpenArray(ctx, s, path, nil)
+	if err != nil {
+		return false, err
+	}
+	shape, size := a.Shape(), a.Chunks()
+	for _, key := range chunks {
+		row, col := uint64(uint32(key>>32))*size[0], uint64(uint32(key))*size[1]
+		rows, cols := min(size[0], shape[0]-row), min(size[1], shape[1]-col)
+		chunk, err := a.Read(ctx, []uint64{row, col}, []uint64{rows, cols})
+		if err != nil {
+			return false, err
+		}
+		cells, err := chunk.Float64s()
+		if err != nil {
+			return false, err
+		}
+		means := make([]float64, int(rows)/factor*(int(cols)/factor))
+		overview.Mean(cells, int(rows), int(cols), factor, means)
+		if slices.ContainsFunc(means, func(v float64) bool { return !math.IsNaN(v) }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func scanSnapshot(ctx context.Context, s *icechunk.Session, layout layerLayout, disk *inventory, complete bool) (snapshotReport, error) {
 	snap := s.Snapshot()
 	out := snapshotReport{ID: snap.ID().String(), SpecVersion: snap.SpecVersion(), nativeNodes: map[string]*icechunk.Node{}}
@@ -430,16 +462,27 @@ func scanSnapshot(ctx context.Context, s *icechunk.Session, layout layerLayout, 
 					}
 				} else {
 					factor := uint32(lv / levels[i-1])
-					parents := map[uint64]bool{}
+					// The stored chunks of the finer level, by the overview chunk above them.
+					below := map[uint64][]uint64{}
 					for key := range prior {
-						parents[coordKey(uint32(key>>32)/factor, uint32(key)/factor)] = true
-					}
-					if complete && len(coords) != len(parents) {
-						return out, fmt.Errorf("incomplete overview chunk coverage at %s", n.Path)
+						parent := coordKey(uint32(key>>32)/factor, uint32(key)/factor)
+						below[parent] = append(below[parent], key)
 					}
 					for key := range coords {
-						if !parents[key] {
+						if below[key] == nil {
 							return out, fmt.Errorf("overview chunk outside populated parent coverage at %s", n.Path)
+						}
+					}
+					for key, fine := range below {
+						if !complete || coords[key] {
+							continue
+						}
+						missing, err := hasOverview(ctx, s, nodePath(z, levels[i-1]), fine, int(factor))
+						if err != nil {
+							return out, err
+						}
+						if missing {
+							return out, fmt.Errorf("incomplete overview chunk coverage at %s", n.Path)
 						}
 					}
 				}
