@@ -10,6 +10,7 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,6 +76,97 @@ func writeSource(t *testing.T, write func(*geozarr.DatasetSpec) error) {
 	}
 	if err := write(spec); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// update takes the sources that Update takes and no others, and gives the same
+// cells. The files don't say which datum the heights are in, so a flag does.
+func TestUpdateFrames(t *testing.T) {
+	dir := t.TempDir()
+	world, patch := filepath.Join(dir, "world"), filepath.Join(dir, "patch.zarr")
+	writeSource(t, func(spec *geozarr.DatasetSpec) error {
+		return geozarr.Write(ctx, zarr.NewLocalStore(patch), "", spec, nil)
+	})
+	cli(t, "init", world)
+	db, err := utmdb.Open(ctx, storage.NewLocal(world), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, err := geozarr.Open(ctx, geozarr.StoreSource(zarr.NewLocalStoreReadOnly(patch)), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const grs80 = `SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]`
+	const nad83_2011 = `GEOGCS["NAD83(2011)",DATUM["NAD83_National_Spatial_Reference_System_2011",` + grs80
+	const assume = "the positions are already in WGS 84"
+	cells := map[string][]float64{} // of each accepted case
+	for i, c := range []struct {
+		name, crs, vertical, assume string
+		accepted                    bool
+	}{
+		{"WGS 84", "EPSG:4326", "EGM2008", "", true},
+		{"NAD83(2011)", nad83_2011, "EGM2008", "", true},
+		{"ITRF2014", `GEOGCS["ITRF2014",DATUM["International_Terrestrial_Reference_Frame_2014",` + grs80, "EGM2008", "", true},
+		{"NAD83(2011), as it is", nad83_2011, "EGM2008", assume, true},
+		{"NAD83(2011), heights in NAVD88", nad83_2011, "NAVD88", "", false},
+		{"NAD83(2011), heights in no datum", nad83_2011, "", "", false},
+		{"WGS 84, heights in NAVD88", "EPSG:4326", "NAVD88", "", false},
+		{"NAD83 of 1986", "EPSG:4269", "EGM2008", "", false},
+		{"an ellipsoid without a datum", "+proj=longlat +ellps=GRS80", "EGM2008", "", false},
+	} {
+		// Each side has a layer of its own.
+		layers := [2]string{fmt.Sprintf("library%d", i), fmt.Sprintf("command%d", i)}
+		for _, l := range layers {
+			if err := db.CreateLayer(ctx, utmdb.Layer{Name: l, DataType: "float64", Native: space.M50, SpatialChunk: 250, VerticalDatum: "EGM2008", Zones: []space.Zone{10, 11}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		crs, err := geozarr.ParseCRS(c.crs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := source.NewRaster(ctx, ds, "dem", &source.RasterOptions{CRS: crs, Frame: &space.Frame{Vertical: c.vertical}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, want := db.Update(ctx, nil, utmdb.Patch{Layer: layers[0], Source: r, AssumeFrame: c.assume})
+		got := cliErr("update", world, layers[1], "-src", patch, "-var", "dem", "-crs", c.crs, "-vertical", c.vertical, "-assume-frame", c.assume)
+		if (want == nil) != c.accepted || (got == nil) != c.accepted {
+			t.Errorf("%s: %v from Update, %v from update", c.name, want, got)
+			continue
+		}
+		if !c.accepted {
+			if !errors.Is(got, utmdb.ErrFrame) || !strings.Contains(got.Error(), "-assume-frame") {
+				t.Errorf("%s: %v", c.name, got)
+			}
+			continue
+		}
+		rd, err := db.Reader(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var vals [2][]float64
+		for k, l := range layers {
+			ps, err := rd.Read(ctx, l, space.Box{West: -120.05, South: 49.23, East: -120.03, North: 49.27}, 0, nil)
+			if err != nil || len(ps) != 1 {
+				t.Fatal(len(ps), err)
+			}
+			vals[k] = ps[0].Float64s()
+		}
+		if !slices.Equal(vals[0], vals[1]) {
+			t.Errorf("%s: Update and update give different cells", c.name)
+		}
+		cells[c.name] = vals[1]
+	}
+	// The surface rises by 50 a degree to the east and by 20 to the north, so the
+	// values show where a source was put. PROJ moves NAD83(2011) by 1.5 m, which
+	// is 9.39e-4 here, and ITRF2014 by less than a millimetre.
+	for name, want := range map[string]float64{"NAD83(2011)": 9.39e-4, "ITRF2014": 0, "NAD83(2011), as it is": 0} {
+		for i, v := range cells[name] {
+			if d := v - cells["WGS 84"][i]; math.Abs(d-want) > 2e-5 {
+				t.Fatalf("%s: cell %d differs by %g from the unshifted one, want %g", name, i, d, want)
+			}
+		}
 	}
 }
 

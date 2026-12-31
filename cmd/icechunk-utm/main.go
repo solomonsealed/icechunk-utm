@@ -359,8 +359,8 @@ func update(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	crs := fs.String("crs", "", "the source's CRS, such as EPSG:4326, if it has none or the wrong one")
 	nodata := fs.String("nodata", "", "a source value meaning no data, besides NaN")
 	kernel := fs.String("kernel", "bilinear", "how cells are sampled: bilinear, nearest or mode")
-	vertical := fs.String("vertical", "", "the source's vertical datum, which must be the layer's")
-	assume := fs.String("assume-frame", "", "accept a source in another frame, for this reason, which goes in the commit")
+	vertical := fs.String("vertical", "", "the vertical datum that the source's heights are in, which must be the layer's, as update can't shift heights")
+	assume := fs.String("assume-frame", "", "write a source in another frame as it is, without a shift, for this reason, which goes in the commit")
 	merge := fs.String("merge", "replace", "how a source value meets a stored one: replace, add, min or max")
 	job := fs.String("job", "", "the job id: an update whose job committed before writes nothing")
 	message := fs.String("m", "", "the commit message")
@@ -389,6 +389,9 @@ func update(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		}
 		opts.NoData = &v
 	}
+	if *vertical != "" { // the files don't always say, and the CRS gives the rest
+		opts.Frame = &space.Frame{Vertical: *vertical}
+	}
 	mergeFn, err := mergeOf(*merge)
 	if err != nil {
 		return err
@@ -401,29 +404,17 @@ func update(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err != nil {
 		return fmt.Errorf("-src %s: %w", *src, err)
 	}
-	if *vertical != "" {
-		s = vertically{s, *vertical}
-	}
 	res, err := db.Update(ctx, &utmdb.UpdateOptions{
 		Job: *job, Message: *message, MaxChunks: *maxChunks, Concurrency: *concurrency,
 		Metadata: map[string]any{"utm:source": desc, "utm:service": service},
 	}, utmdb.Patch{Layer: pos[1], Source: s, Merge: mergeFn, AssumeFrame: *assume})
+	if errors.Is(err, utmdb.ErrFrame) {
+		return fmt.Errorf("%w (-vertical names the datum of the source's heights, but update can't shift them to another; -assume-frame writes the source as it is, without a shift)", err)
+	}
 	if err != nil {
 		return err
 	}
 	return printResult(stdout, res)
-}
-
-// vertically gives a source the vertical datum its files don't say.
-type vertically struct {
-	utmdb.Source
-	datum string
-}
-
-func (v vertically) Frame() space.Frame {
-	f := v.Source.Frame()
-	f.Vertical = v.datum
-	return f
 }
 
 // openSource opens a variable of an Icechunk repository or, failing that, a
