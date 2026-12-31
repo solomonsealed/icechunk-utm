@@ -213,17 +213,15 @@ func TestPowerCut(t *testing.T) {
 		if err := os.Remove(filepath.Join(cut, ".glo30-active")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
-		db, err := utmdb.Open(ctx, storage.NewLocal(cut), nil)
-		if errors.Is(err, utmdb.ErrNotGrid) && i == 0 {
-			continue // the repository was only just created
-		} else if err != nil {
+		h := history{}
+		if db, err := utmdb.Open(ctx, storage.NewLocal(cut), nil); err == nil {
+			if h, err = inspectHistory(ctx, db, p, digest(lock)); err != nil {
+				t.Fatalf("cut %d: %v", i, err)
+			}
+			storedChunks(t, cut)
+		} else if i > 0 || !errors.Is(err, icechunk.ErrRepositoryNotFound) {
 			t.Fatalf("cut %d: %v", i, err)
-		}
-		h, err := inspectHistory(ctx, db, p, digest(lock))
-		if err != nil {
-			t.Fatalf("cut %d: %v", i, err)
-		}
-		storedChunks(t, cut)
+		} // else the repository was only just created
 		res, err := executeLocal(ctx, cut, p, lock, src)
 		if err != nil {
 			t.Fatalf("cut %d, after %d finished zones: %v", i, len(h.completed), err)
@@ -236,9 +234,9 @@ func TestPowerCut(t *testing.T) {
 		}
 		finished = append(finished, len(h.completed))
 	}
-	// The grid, the layer, the lock, two zones, their tag, the overviews and
-	// their tag.
-	if !slices.Equal(finished, []int{0, 0, 0, 1, 2, 2, 2, 2}) {
+	// The repository, the grid, the layer, the lock, two zones, their tag, the
+	// overviews and their tag.
+	if !slices.Equal(finished, []int{0, 0, 0, 0, 1, 2, 2, 2, 2}) {
 		t.Errorf("finished zones after each power cut: %v", finished)
 	}
 }

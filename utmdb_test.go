@@ -76,6 +76,114 @@ func TestCreateAndOpen(t *testing.T) {
 	}
 }
 
+// dying is memory storage that takes so many writes and then fails, as for a
+// program that ends there.
+type dying struct {
+	*storage.Memory
+	writes int
+}
+
+func (d *dying) Put(ctx context.Context, key string, data []byte, opts *storage.PutOptions) (string, error) {
+	if d.writes == 0 {
+		return "", errors.New("the program ended")
+	}
+	d.writes--
+	return d.Memory.Put(ctx, key, data, opts)
+}
+
+// Wherever a Create is interrupted, the next one completes the grid. Until then
+// there is none.
+func TestCreateInterrupted(t *testing.T) {
+	content := func(st storage.Storage) string {
+		db, err := Open(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := s.Nodes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := db.repo.Config(ctx)
+		out := fmt.Sprint(config, err)
+		for _, n := range nodes {
+			out += fmt.Sprintf("%s %s\n", n.Path, n.ZarrMetadata)
+		}
+		return out
+	}
+	whole := storage.NewMemory(nil)
+	if _, err := Create(ctx, whole, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := content(whole)
+	for writes := 0; ; writes++ {
+		st := storage.NewMemory(nil)
+		_, err := Create(ctx, &dying{st, writes}, nil)
+		if err == nil {
+			if writes < 6 { // three files make the repository, and three commit the grid
+				t.Errorf("Create made only %d writes", writes)
+			}
+			break
+		}
+		if _, err := Open(ctx, st, nil); !errors.Is(err, icechunk.ErrRepositoryNotFound) {
+			t.Errorf("Open after %d writes: %v, want ErrRepositoryNotFound", writes, err)
+		}
+		if _, err := Create(ctx, st, nil); err != nil {
+			t.Errorf("Create after %d writes: %v", writes, err)
+			continue
+		}
+		if got := content(st); got != want {
+			t.Errorf("the grid of the Create after %d writes differs:\n%s\nwant\n%s", writes, got, want)
+		}
+		if _, err := Create(ctx, st, nil); !errors.Is(err, icechunk.ErrAlreadyExists) {
+			t.Errorf("another Create: %v, want ErrAlreadyExists", err)
+		}
+	}
+}
+
+// Create leaves every repository alone that isn't its own, or that has been
+// used, also if it holds no grid.
+func TestCreateInRepository(t *testing.T) {
+	for name, make := range map[string]func(st storage.Storage) error{
+		"without configuration": func(st storage.Storage) error {
+			_, err := icechunk.Create(ctx, st, nil)
+			return err
+		},
+		"with a tag": func(st storage.Storage) error {
+			repo, err := createRepository(ctx, st, nil)
+			if err != nil {
+				return err
+			}
+			return repo.CreateTag(ctx, "mine", icechunk.InitialSnapshotID)
+		},
+		"with a commit on a branch": func(st storage.Storage) error {
+			repo, err := createRepository(ctx, st, nil)
+			if err != nil {
+				return err
+			}
+			if err := repo.CreateBranch(ctx, "mine", icechunk.InitialSnapshotID); err != nil {
+				return err
+			}
+			_, err = repo.Transaction(ctx, "mine", "a group", func(s *icechunk.Session) error { return s.CreateGroup(ctx, "/", nil) }, nil)
+			return err
+		},
+	} {
+		st := storage.NewMemory(nil)
+		if err := make(st); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Create(ctx, st, nil); !errors.Is(err, icechunk.ErrAlreadyExists) {
+			t.Errorf("Create in a repository %s: %v, want ErrAlreadyExists", name, err)
+		}
+		if _, err := Open(ctx, st, nil); !errors.Is(err, ErrNotGrid) {
+			t.Errorf("Open of a repository %s: %v, want ErrNotGrid", name, err)
+		}
+	}
+}
+
 func TestOpenReader(t *testing.T) {
 	st := storage.NewMemory(nil)
 	db, err := Create(ctx, st, nil)
