@@ -121,7 +121,10 @@ verified files, verified bytes and reserved verification/range work.
 Keep downloaded files read-only during ingest. Each sampling lease and each
 range descriptor check the verified file identity, size and modification
 time, including when the TIFF reader can serve a cached prefix. Ordinary
-modification, truncation or path replacement stops the ingest. The file
+modification, truncation or replacement by other bytes stops the ingest. If
+nothing but the identity has changed, the router hashes the file again,
+since exFAT, FAT and some network drives can give an untouched file another
+inode number. That counts as one range read of the whole file. The file
 generation checks assume that concurrent writers cannot deliberately
 change bytes while preserving its identity, size and timestamp. A fresh
 router verifies each file it needs again, including on restart with the

@@ -36,7 +36,8 @@ type LocalOptions struct {
 // VerifiedTiles and VerifiedBytes count successful, unique SHA-256 checks.
 // VerifyBytes counts reserved bytes for hashing, including failed attempts.
 // RangeReads and RangeBytes count reserved read operations and bytes. Each
-// ordinary out-of-range EOF response consumes no actual read budget.
+// ordinary out-of-range EOF response consumes no actual read budget. A
+// verified tile that is hashed again counts as one range read of the file.
 type LocalStats struct {
 	VerifiedTiles int
 	VerifiedBytes uint64
@@ -62,7 +63,8 @@ var _ source.Source = (*LocalRouter)(nil)
 // Individual COGs remain unopened until needed. Use CheckFiles before a
 // full job to check that all downloaded paths and sizes are present. On the
 // first use of a tile, verify its SHA-256 by streaming its exact bytes. Later
-// opens reuse the verified file identity, including after metadata eviction.
+// opens reuse the verified file identity, including after metadata eviction,
+// and hash the tile again if nothing but its identity has changed.
 func NewLocalRouter(ctx context.Context, c *Catalog, d *Downloads, tilesRoot string, opts *LocalOptions) (*LocalRouter, error) {
 	if c == nil || c.Len() == 0 || d == nil || d.CatalogSHA256() != c.SHA256() || d.Len() != c.Len() || d.SourceBytes() != c.SourceBytes() {
 		return nil, fmt.Errorf("glo30: downloads manifest must agree with the full validated catalog")
@@ -133,6 +135,7 @@ type localFiles struct {
 	opts          LocalOptions
 	slots         chan struct{}
 	verifyBuffers sync.Pool
+	rehash        sync.Mutex // held while a renumbered tile is hashed again
 
 	mu       sync.Mutex
 	verified map[string]os.FileInfo
@@ -172,13 +175,15 @@ func (s *localFiles) stat(t Tile) (os.FileInfo, error) {
 	return info, nil
 }
 
+const identityChange = "file identity"
+
 // Comparing the same opened file, its size and modification time catches
 // ordinary changes and path replacements. Files must remain read-only:
 // metadata checks cannot authenticate deliberate same-size, same-time edits.
 func generationChanges(a, b os.FileInfo) string {
 	var changes []string
 	if !os.SameFile(a, b) {
-		changes = append(changes, "file identity")
+		changes = append(changes, identityChange)
 	}
 	if a.Size() != b.Size() {
 		changes = append(changes, fmt.Sprintf("size from %d to %d bytes", a.Size(), b.Size()))
@@ -189,16 +194,90 @@ func generationChanges(a, b os.FileInfo) string {
 	return strings.Join(changes, ", ")
 }
 
-func (s *localFiles) matchVerified(t Tile, info os.FileInfo, operation string) error {
+// matchVerified compares a file with the verified one. A renumbered file
+// differs in nothing but its identity. Any other change is an error.
+//
+// exFAT and FAT store no inode numbers. Linux makes one up when it loads a
+// file's directory entry, and another one when it loads the entry again after
+// dropping it from memory. Some FUSE and network file systems do the same. So
+// a new number alone doesn't show that a tile was replaced: its bytes decide.
+func (s *localFiles) matchVerified(t Tile, info os.FileInfo, operation string) (renumbered bool, err error) {
 	s.mu.Lock()
 	verified := s.verified[t.Key]
 	s.mu.Unlock()
 	if verified == nil {
-		return fmt.Errorf("glo30: no verified identity for downloaded tile %q (%s)", t.Key, operation)
+		return false, fmt.Errorf("glo30: no verified identity for downloaded tile %q (%s)", t.Key, operation)
 	}
-	if changes := generationChanges(verified, info); changes != "" {
-		return fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest (%s, %s)", t.Key, operation, changes)
+	changes := generationChanges(verified, info)
+	if changes != "" && changes != identityChange {
+		return false, fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest (%s, %s)", t.Key, operation, changes)
 	}
+	return changes != "", nil
+}
+
+// matchOpen checks an open tile against the verified one. It hashes a
+// renumbered tile again and keeps the new identity if the bytes are still the
+// manifest's. They count against the range budget, since the verification
+// budget may cover each tile only once.
+func (s *localFiles) matchOpen(ctx context.Context, t Tile, f *os.File, info os.FileInfo, operation string) error {
+	if renumbered, err := s.matchVerified(t, info, operation); !renumbered {
+		return err
+	}
+	// Another reader may have hashed the tile while this one waited.
+	s.rehash.Lock()
+	defer s.rehash.Unlock()
+	if renumbered, err := s.matchVerified(t, info, operation); !renumbered {
+		return err
+	}
+	if err := s.reserveRange(uint64(t.Size)); err != nil {
+		return err
+	}
+	same, err := s.hash(ctx, t, f)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return fmt.Errorf("glo30: verified downloaded tile %q changed during this ingest (%s, %s, SHA-256)", t.Key, operation, identityChange)
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if changes := generationChanges(info, after); changes != "" {
+		return fmt.Errorf("glo30: downloaded tile %q changed during verification (open file, %s)", t.Key, changes)
+	}
+	s.mu.Lock()
+	s.verified[t.Key] = after
+	s.mu.Unlock()
+	return nil
+}
+
+// hash reads a whole open tile and reports whether it holds the manifest's
+// bytes. It uses one reusable-size buffer per open descriptor.
+func (s *localFiles) hash(ctx context.Context, t Tile, f *os.File) (bool, error) {
+	h := sha256.New()
+	buffer := s.verifyBuffers.Get().([]byte)
+	defer s.verifyBuffers.Put(buffer)
+	n, err := io.CopyBuffer(h, contextReader{ctx: ctx, r: io.NewSectionReader(f, 0, t.Size)}, buffer)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	want := s.downloads.files[t.Key]
+	return n == t.Size && bytes.Equal(h.Sum(nil), want[:]), nil
+}
+
+// reserveRange counts one read of n bytes before it happens.
+func (s *localFiles) reserveRange(n uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !fitsBudget(s.stats.RangeReads, 1, s.opts.MaxRangeReads) || !fitsBudget(s.stats.RangeBytes, n, s.opts.MaxRangeBytes) {
+		return fmt.Errorf("glo30: local range read budget exceeded")
+	}
+	s.stats.RangeReads++
+	s.stats.RangeBytes += n
 	return nil
 }
 
@@ -213,7 +292,13 @@ func (s *localFiles) checkPath(ctx context.Context, t Tile) error {
 	if err != nil {
 		return err
 	}
-	return s.matchVerified(t, info, "path check")
+	const operation = "path check"
+	if renumbered, err := s.matchVerified(t, info, operation); !renumbered {
+		return err
+	}
+	return s.withFile(ctx, t, func(f *os.File, info os.FileInfo) error {
+		return s.matchOpen(ctx, t, f, info, operation)
+	})
 }
 
 func (s *localFiles) withFile(ctx context.Context, t Tile, visit func(*os.File, os.FileInfo) error) error {
@@ -247,7 +332,7 @@ func fitsBudget(used, amount, limit uint64) bool {
 
 // Router coalesces metadata opens for each tile, so a first verification is
 // shared by concurrent callers. A failed or canceled check does not mark the
-// file verified. An already-verified identity is never silently replaced.
+// file verified. Only another hash replaces an already-verified identity.
 func (s *localFiles) verify(ctx context.Context, t Tile) error {
 	s.mu.Lock()
 	already := s.verified[t.Key] != nil
@@ -263,20 +348,11 @@ func (s *localFiles) verify(ctx context.Context, t Tile) error {
 		}
 		s.stats.VerifyBytes += uint64(t.Size)
 		s.mu.Unlock()
-		h := sha256.New()
-		// Hash a bounded stream using one reusable-size buffer per open
-		// descriptor. Check the actual byte count and file state afterwards.
-		buffer := s.verifyBuffers.Get().([]byte)
-		defer s.verifyBuffers.Put(buffer)
-		n, err := io.CopyBuffer(h, io.LimitReader(contextReader{ctx: ctx, r: f}, t.Size), buffer)
+		same, err := s.hash(ctx, t, f)
 		if err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		want := s.downloads.files[t.Key]
-		if n != t.Size || !bytes.Equal(h.Sum(nil), want[:]) {
+		if !same {
 			return fmt.Errorf("glo30: downloaded tile %q SHA-256 or size differs from manifest", t.Key)
 		}
 		after, err := f.Stat()
@@ -342,18 +418,12 @@ func (s *localTileStore) Get(ctx context.Context, key string, r zarr.ByteRange) 
 	}
 	var data []byte
 	err := s.files.withFile(ctx, s.tile, func(f *os.File, before os.FileInfo) error {
-		if err := s.files.matchVerified(s.tile, before, "range open"); err != nil {
+		if err := s.files.matchOpen(ctx, s.tile, f, before, "range open"); err != nil {
 			return err
 		}
-		s.files.mu.Lock()
-		stats := &s.files.stats
-		if !fitsBudget(stats.RangeReads, 1, s.files.opts.MaxRangeReads) || !fitsBudget(stats.RangeBytes, uint64(r.Length), s.files.opts.MaxRangeBytes) {
-			s.files.mu.Unlock()
-			return fmt.Errorf("glo30: local range read budget exceeded")
+		if err := s.files.reserveRange(uint64(r.Length)); err != nil {
+			return err
 		}
-		stats.RangeReads++
-		stats.RangeBytes += uint64(r.Length)
-		s.files.mu.Unlock()
 		data = make([]byte, int(r.Length))
 		n, err := f.ReadAt(data, r.Offset)
 		if err != nil && err != io.EOF {
