@@ -1,0 +1,18 @@
+# pip is left out: the versions in consistency/requirements.txt are tied to
+# the recordings, and each bump needs a re-record.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # In one pull request: an icechunk-go release works with the zarr-go
+      # version it requires, and not always with a newer one.
+      siblings:
+        patterns:
+          - github.com/solomonsealed/*
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
