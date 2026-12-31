@@ -369,9 +369,7 @@ func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z spac
 			rowOff := int(fStart[lead]/uint64(factor) - cStart[lead])
 			colOff := int(fStart[lead+1]/uint64(factor) - cStart[lead+1])
 			for t := range layers {
-				for i := range n {
-					src[i] = fc.decode(fnd.Data, t*n+i)
-				}
+				fc.decode(src, fnd.Data[t*n*fc.size:])
 				aggregate(src, fRows, fCols, factor, block)
 				for r := range bRows {
 					for c := range bCols {

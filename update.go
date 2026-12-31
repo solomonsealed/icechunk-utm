@@ -551,7 +551,9 @@ func (u *patchRun) window(ctx context.Context, w space.Window, b *buffers) error
 			j := (r+rowOff)*int(chunk.Cols) + c + colOff
 			v := b.dst[i]
 			if u.patch.Merge != nil {
-				v = u.patch.Merge(oa.c.decode(nd.Data, j), v)
+				var old [1]float64
+				oa.c.decode(old[:], nd.Data[j*oa.c.size:])
+				v = u.patch.Merge(old[0], v)
 			}
 			if err := oa.c.encode(nd.Data, j, v); err != nil {
 				return fmt.Errorf("%s zone %s: %w", u.layer.Name, w.Zone, err)
