@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -175,6 +177,78 @@ func TestJobDeliveredTwice(t *testing.T) {
 	}
 	if v, _, err := newRunner(st).Cell(ctx, "surface", 13, 47.08); !math.IsNaN(v) || err != nil {
 		t.Errorf("Cell with no value: %v, %v", v, err)
+	}
+}
+
+// coldStorage lets nobody read the grid's repo object before three requests
+// want it. The first of them gets an error from R2.
+type coldStorage struct {
+	storage.Storage
+	mu        sync.Mutex
+	repo      int // reads of the repo object
+	snapshots int
+	three     chan struct{}
+}
+
+func (c *coldStorage) Get(ctx context.Context, key string, opts *storage.GetOptions) ([]byte, error) {
+	c.mu.Lock()
+	if strings.HasPrefix(key, "snapshots/") {
+		c.snapshots++
+	}
+	if key == "repo" {
+		if c.repo++; c.repo == 3 {
+			close(c.three)
+		}
+	}
+	first := key == "repo" && c.repo == 1
+	c.mu.Unlock()
+	if key == "repo" {
+		select {
+		case <-c.three:
+		case <-time.After(2 * time.Second):
+			return nil, errors.New("the other requests are waiting for this one")
+		}
+	}
+	if first {
+		return nil, errors.New("get: We encountered an internal error. Please try again. (10002)")
+	}
+	return c.Storage.Get(ctx, key, opts)
+}
+
+// Requests that come before the grid is open don't wait for each other, a
+// failed read fails only its own request, and the grid is then kept open.
+func TestColdRequests(t *testing.T) {
+	st := storage.NewMemory(nil)
+	for _, j := range []string{layerJob, `{"id": "five", "update": {"layer": "surface", "source": {"plane": {"box": ` + seamBox + `, "value": 5}}}}`} {
+		if _, err := newRunner(st).Run(ctx, parse(t, j)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cold := &coldStorage{Storage: st, three: make(chan struct{})}
+	r := newRunner(cold)
+	cell := func() error {
+		v, _, err := r.Cell(ctx, "surface", 12.03, 47.08)
+		if err == nil && v != 5 {
+			err = fmt.Errorf("value %v, want 5", v)
+		}
+		return err
+	}
+	errs := make(chan error, 3)
+	for range 3 {
+		go func() { errs <- cell() }()
+	}
+	var failed []error
+	for range 3 {
+		if err := <-errs; err != nil {
+			failed = append(failed, err)
+		}
+	}
+	if len(failed) != 1 || !strings.Contains(failed[0].Error(), "10002") {
+		t.Errorf("three requests at a cold start: %v, want one failed read", failed)
+	}
+	before := cold.snapshots
+	if err := cell(); err != nil || cold.snapshots != before {
+		t.Errorf("a later request: %v, reading %d snapshots", err, cold.snapshots-before)
 	}
 }
 
