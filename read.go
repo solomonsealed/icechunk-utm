@@ -2,6 +2,7 @@ package utmdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"math"
@@ -234,7 +235,11 @@ type MosaicOptions struct {
 	// At is the index along the layer's dimensions before (y, x).
 	At []uint64
 	// Level is the level read: if zero, the coarsest no larger than the
-	// target's cells.
+	// target's cells. The cell in the middle of the target decides, by its
+	// shorter side on the ground. It may be 5% smaller than the level, because
+	// projections aren't true to scale everywhere. If the level has too many
+	// cells for one read, a coarser one is read, up to the size that the cells
+	// have in the units of the target's CRS.
 	Level space.Level
 	// Kernel is how cells are sampled. It defaults to Bilinear, or Nearest for
 	// a Mode variable.
@@ -263,9 +268,9 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 	if err != nil {
 		return nil, err
 	}
-	level := opts.Level
+	level, coarsest := opts.Level, opts.Level
 	if level == 0 {
-		level = levelFor(l, target)
+		level, coarsest = levelFor(l, target), l.levelWithin(unitCell(target))
 	}
 	kernel := warp.Bilinear
 	if v.Aggregate == Mode {
@@ -277,18 +282,30 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 	if _, err := target.Bounds(); err != nil {
 		return nil, err // the target isn't on the ground
 	}
-	out := make([]float64, target.Rows*target.Cols)
 	// The zones come from the cells: the bounds of a map of the world can leave
 	// out a cap that lies inside the map.
-	zones := make([]space.Zone, len(out)) // 0 for a cell that isn't on the ground
-	var used [space.UPSSouth + 1]bool
+	zones := make([]space.Zone, target.Rows*target.Cols) // 0 for a cell that isn't on the ground
 	lonlat := target.LonLat()
-	for i := range out {
-		out[i] = math.NaN()
+	for i := range zones {
 		if lon, lat, ok := lonlat.At(i/target.Cols, i%target.Cols); ok {
 			zones[i] = space.ZoneOf(lon, lat)
-			used[zones[i]] = true
 		}
+	}
+	for {
+		out, err := r.mosaic(ctx, l, v, opts.At, target, zones, level, kernel)
+		if level == coarsest || !errors.Is(err, warp.ErrTooLarge) {
+			return out, err
+		}
+		level, _, _ = level.Parent()
+	}
+}
+
+// mosaic warps one level onto a target whose cells belong to zones.
+func (r *Reader) mosaic(ctx context.Context, l *layerInfo, v *varInfo, at []uint64, target space.Grid, zones []space.Zone, level space.Level, kernel warp.Kernel) ([]float64, error) {
+	out := make([]float64, len(zones))
+	var used [space.UPSSouth + 1]bool
+	for i, z := range zones {
+		out[i], used[z] = math.NaN(), true
 	}
 	mask := make([]bool, len(out))
 	dst := make([]float64, len(out))
@@ -310,7 +327,7 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 			Grid: space.Grid{CRS: z.CRS(), Transform: layout.Transform(), Rows: int(rows), Cols: int(cols)},
 			Read: func(ctx context.Context, row, col, nrows, ncols int) ([]float64, error) {
 				rw := space.Window{Zone: z, Level: level, Row: uint64(row), Col: uint64(col), Rows: uint64(nrows), Cols: uint64(ncols)}
-				nd, err := readRegion(ctx, a, opts.At, rw)
+				nd, err := readRegion(ctx, a, at, rw)
 				if err != nil {
 					return nil, err
 				}
@@ -331,13 +348,20 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 	return out, nil
 }
 
-// levelFor returns the coarsest level no larger than the target's cells, or
-// the layer's finest.
+// levelFor returns the coarsest level no larger than the target's cells, or the
+// layer's finest.
+//
+// The cells of a map differ in size. In longitude and latitude, and in Web
+// Mercator, they shrink towards the poles, where some have no width at all. So
+// the one in the middle decides, by its shorter side. At the edge of its area a
+// projection can be 5% off, and cells of 100 m still read the 100 m level there.
 func levelFor(l *layerInfo, target space.Grid) space.Level {
-	cell := math.Hypot(target.Transform[0], target.Transform[3])
-	if target.CRS.IsGeographic() {
-		cell *= 111_000
-	}
+	return l.levelWithin(min(unitCell(target), middleCell(target)*1.05))
+}
+
+// levelWithin returns the coarsest level with cells no larger than cell metres,
+// or the finest.
+func (l *layerInfo) levelWithin(cell float64) space.Level {
 	best := l.native
 	for _, lv := range l.levels() {
 		if lv.Cell() <= cell*(1+1e-9) {
@@ -345,4 +369,41 @@ func levelFor(l *layerInfo, target space.Grid) space.Level {
 		}
 	}
 	return best
+}
+
+// unitCell returns the length of a grid's cells along its rows in metres, as the
+// CRS's units have it.
+func unitCell(g space.Grid) float64 {
+	unit := g.CRS.Units()
+	if g.CRS.IsGeographic() || g.CRS.IsRotated() {
+		unit = 111_000
+	}
+	return math.Hypot(g.Transform[0], g.Transform[3]) * unit
+}
+
+// middleCell returns the shorter side on the ground, in metres, of the cell in
+// the middle of a grid. It is infinite if the middle isn't on the ground.
+func middleCell(g space.Grid) float64 {
+	at := func(col, row float64) (p [3]float64, ok bool) {
+		lon, lat, err := g.CRS.Inverse(g.Transform.Apply(col, row))
+		if err == nil {
+			p[0], p[1], p[2] = space.LonLatCRS().Geocentric(lon, lat, 0)
+		}
+		return p, err == nil
+	}
+	col, row := float64(g.Cols)/2, float64(g.Rows)/2
+	middle, ok := at(col, row)
+	short := math.Inf(1)
+	for _, half := range [2][2]float64{{0.5, 0}, {0, 0.5}} {
+		a, okA := at(col-half[0], row-half[1])
+		b, okB := at(col+half[0], row+half[1])
+		if ok && okA && okB { // by way of the middle, as a cell can go around the world
+			short = min(short, distance(a, middle)+distance(middle, b))
+		}
+	}
+	return short
+}
+
+func distance(a, b [3]float64) float64 {
+	return math.Hypot(math.Hypot(a[0]-b[0], a[1]-b[1]), a[2]-b[2])
 }
