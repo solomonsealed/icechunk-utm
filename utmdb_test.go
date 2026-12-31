@@ -1487,6 +1487,55 @@ func TestMosaic(t *testing.T) {
 	}
 }
 
+// A map of the world shows both caps, with the poles at its edge or inside it.
+func TestMosaicWorld(t *testing.T) {
+	db := newDB(t)
+	zones := []space.Zone{33, space.UPSNorth, space.UPSSouth}
+	if err := db.CreateLayer(ctx, Layer{Name: "surface", DataType: "float32", Native: space.KM1, SpatialChunk: 250, Zones: zones}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []space.Box{{West: -180, South: 89, East: 180, North: 90}, {West: 14, South: 45, East: 16, North: 47}, {West: -180, South: -90, East: 180, North: -89}} {
+		if _, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, Patch{Layer: "surface", Source: source.Func{Box: b, At: always}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalArea, err := geozarr.ParseProjString("+proj=laea +lat_0=0 +datum=WGS84")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]space.Grid{
+		"longitude and latitude": {CRS: space.LonLatCRS(), Transform: geozarr.Affine{1, 0, -180, 0, -1, 90}, Rows: 180, Cols: 360},
+		"equal area":             {CRS: equalArea, Transform: geozarr.Affine{50_000, 0, -12_700_000, 0, -50_000, 12_700_000}, Rows: 508, Cols: 508},
+	} {
+		vals, err := r.Mosaic(ctx, "surface", target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cells, holes, worst := map[space.Zone]int{}, map[space.Zone]int{}, 0.0
+		for i, v := range vals {
+			lon, lat, err := target.CRS.Inverse(target.Centre(i/target.Cols, i%target.Cols))
+			if err != nil || !(math.Abs(lat) > 89.35 || math.Abs(lat-46) < 0.6 && math.Abs(lon-15) < 0.6) {
+				continue // outside the map's outline, or not wholly in a box
+			}
+			z := space.ZoneOf(lon, lat)
+			cells[z]++
+			if math.IsNaN(v) {
+				holes[z]++
+			} else {
+				worst = max(worst, math.Abs(v-surface(lon, lat)))
+			}
+		}
+		t.Logf("%s: cells %v, worst %g m", name, cells, worst)
+		if len(cells) != len(zones) || len(holes) > 0 || worst > 0.02 {
+			t.Errorf("%s: no value in %v of %v cells, worst difference %g m", name, holes, cells, worst)
+		}
+	}
+}
+
 // No seam at the other two kinds of boundary either.
 func TestMosaicAcrossTheAntimeridianAndCap(t *testing.T) {
 	db := newDB(t)

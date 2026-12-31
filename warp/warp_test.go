@@ -341,6 +341,62 @@ func TestOverThePole(t *testing.T) {
 	}
 }
 
+// A pole is infinitely far from a raster on the other one's stereographic
+// projection. A grid from pole to pole still gets what the raster holds, and
+// with a mask it reads only what the cells of the mask need.
+func TestFromPoleToPole(t *testing.T) {
+	const d = 3.0
+	world := lonLatGrid(-180, 90, d, 60, 120)
+	for _, z := range []space.Zone{space.UPSNorth, space.UPSSouth} {
+		const size, cell = 200, 20_000.0
+		g := space.Grid{CRS: z.CRS(), Transform: geozarr.Affine{cell, 0, 0, 0, -cell, size * cell}, Rows: size, Cols: size}
+		vals := make([]float64, size*size)
+		for i := range vals {
+			x, y := g.Centre(i/size, i%size)
+			vals[i] = math.Sin(x/300_000) + math.Cos(y/200_000)
+		}
+		r := memoryRaster(g, vals)
+		read, cells := r.Read, 0
+		r.Read = func(ctx context.Context, row, col, rows, cols int) ([]float64, error) {
+			cells += rows * cols
+			return read(ctx, row, col, rows, cols)
+		}
+		mask := make([]bool, world.Rows*world.Cols)
+		for i := range mask {
+			mask[i] = space.ZoneOf(world.Centre(i/world.Cols, i%world.Cols)) == z
+		}
+		for _, k := range []Kernel{Bilinear, Nearest, Mode} {
+			all, allValid := make([]float64, len(mask)), make([]bool, len(mask))
+			if err := Fill(t.Context(), r, k, world, nil, all, allValid); err != nil {
+				t.Fatal(err)
+			}
+			dst, valid := make([]float64, len(mask)), make([]bool, len(mask))
+			cells = 0
+			if err := Fill(t.Context(), r, k, world, mask, dst, valid); err != nil {
+				t.Fatal(err)
+			}
+			// The caps are 67 and 112 cells wide.
+			if cells > 125*125 {
+				t.Errorf("zone %s, kernel %d: %d of %d cells read", z, k, cells, len(vals))
+			}
+			for i, in := range mask {
+				if !in {
+					continue
+				}
+				// The cell by itself is a grid that doesn't reach the other pole.
+				want, ok := []float64{0}, []bool{false}
+				one := lonLatGrid(-180+d*float64(i%world.Cols), 90-d*float64(i/world.Cols), d, 1, 1)
+				if err := Fill(t.Context(), r, k, one, nil, want, ok); err != nil || !ok[0] {
+					t.Fatal(err, ok)
+				}
+				if !allValid[i] || !valid[i] || all[i] != want[0] || dst[i] != want[0] {
+					t.Fatalf("zone %s, kernel %d, cell %d: %g (valid %v), with a mask %g (valid %v), want %g", z, k, i, all[i], allValid[i], dst[i], valid[i], want[0])
+				}
+			}
+		}
+	}
+}
+
 func TestReadLimit(t *testing.T) {
 	g := lonLatGrid(14, 10, 0.0001, 20000, 20000)
 	r := &Raster{Grid: g, MaxCells: 100, Read: func(context.Context, int, int, int, int) ([]float64, error) {
