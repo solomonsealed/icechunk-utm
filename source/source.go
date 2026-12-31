@@ -95,7 +95,9 @@ func boundsOf(g space.Grid) (space.Box, error) {
 		return b, err
 	}
 	if b.West < -180 || b.East > 180 {
-		if b.East-b.West >= 360 {
+		// Rounding can leave a full turn a little short. Wrapped, its two edges
+		// are one meridian, and a box between them would hold nothing.
+		if b.East-b.West >= 360-1e-9 {
 			b.West, b.East = -180, 180
 		} else {
 			b.West, b.East = space.WrapLon(b.West), space.WrapLon(b.East)
