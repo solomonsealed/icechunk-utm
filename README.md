@@ -368,9 +368,11 @@ finds hard. The gzipped WASM of a small program using this library is 3.1 MB.
 
 Other things to know:
 
-- `RebuildOverviews` finds changes by comparing chunk references, which costs nothing
-  for arrays no commit touched, and memory in proportion to the chunks of those that
-  were. icechunk-go exposing its transaction logs would make it cheaper.
+- `RebuildOverviews` finds what changed since the last rebuild in the transaction logs
+  of the commits in between, so a small patch costs little however large the layer.
+  Where the logs can't tell or are more to read, as with a `Since` on another branch or
+  after many commits, it compares the chunk references of the arrays that changed,
+  which takes memory in proportion to their chunks.
 - A rebuild from nothing doesn't clear overview cells whose fine chunks were deleted.
   Rebuilds that follow an earlier one do.
 - `warp` holds the raster cells a chunk needs in memory, up to a limit it enforces. A

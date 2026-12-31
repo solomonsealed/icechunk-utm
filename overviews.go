@@ -119,6 +119,13 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 			return nil, fmt.Errorf("utmdb: overview checkpoint's native snapshot and baseline must be on branch ancestry")
 		}
 	}
+	var paths []string
+	for _, z := range zones {
+		for _, v := range l.Variables {
+			paths = append(paths, arrayPath(z, layer, l.native, v.Name))
+		}
+	}
+	logged, ok := db.loggedChunks(ctx, from, s, paths)
 	res := &Result{Chunks: map[space.Zone]int{}}
 	total := 0
 	for _, z := range zones {
@@ -144,9 +151,11 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 					return nil, fmt.Errorf("utmdb: native data in zone %s changed after the pinned snapshot: %w", z, icechunk.ErrConflict)
 				}
 			}
-			dirty, err := changedChunks(ctx, from, s, path)
-			if err != nil {
-				return nil, err
+			dirty := logged[path]
+			if !ok {
+				if dirty, err = changedChunks(ctx, from, s, path); err != nil {
+					return nil, err
+				}
 			}
 			fine := l.native
 			for len(dirty) > 0 {
@@ -207,6 +216,99 @@ func (db *DB) overviewBase(ctx context.Context, layer string, since *icechunk.Ve
 		return s, err
 	}
 	return nil, nil
+}
+
+// loggedChunks returns the chunks of some arrays that the commits after from
+// wrote or deleted, by array path, as those commits' transaction logs list them.
+// Where little changed in a large array, that is far less to read than what
+// changedChunks compares. It reports false if the logs can't tell, because from
+// isn't an ancestor of to or a log is missing, or if they may be more to read.
+//
+// A log also lists a chunk that a commit wrote as it was. The block above it
+// then comes out as it was too.
+func (db *DB) loggedChunks(ctx context.Context, from, to *icechunk.Session, paths []string) (map[string][][]uint32, bool) {
+	if from == nil {
+		return nil, false
+	}
+	compared := 0 // the manifests changedChunks would read
+	for _, path := range paths {
+		a, errA := from.Node(path)
+		b, errB := to.Node(path)
+		if errA != nil || errB != nil || a.ID != b.ID || a.Array == nil || b.Array == nil {
+			return nil, false
+		}
+		if !sameManifests(a, b) {
+			compared += len(a.Array.Manifests) + len(b.Array.Manifests)
+		}
+	}
+	if compared == 0 {
+		return nil, true
+	}
+	found := false
+	var commits []icechunk.SnapshotInfo // those after from, newest first
+	for si, err := range db.repo.Ancestry(ctx, icechunk.AtSnapshot(to.SnapshotID())) {
+		if err != nil {
+			return nil, false
+		}
+		if found = si.ID == from.SnapshotID(); found {
+			break
+		}
+		commits = append(commits, si)
+	}
+	if !found {
+		return nil, false
+	}
+	// No expired commit is missing here: expiry ties the oldest snapshot it keeps
+	// to the repository's first one, which has no layer.
+	//
+	// A rebuild writes no native chunk, but its log is long if it was the first.
+	// So begin after the rebuilds that directly follow from.
+	start := from.SnapshotID()
+	for n := len(commits) - 1; n >= 0 && commits[n].Metadata[overviewLayerKey] != nil; n-- {
+		start, commits = commits[n].ID, commits[:n]
+	}
+	// The logs cover the whole grid, so what other layers wrote counts too.
+	written, err := db.manifestsChanged(ctx, start, to)
+	if err != nil || written > compared || len(commits) > compared {
+		return nil, false
+	}
+	d, err := db.repo.Diff(ctx, icechunk.AtSnapshot(start), icechunk.AtSnapshot(to.SnapshotID()))
+	if err != nil {
+		return nil, false
+	}
+	chunks := map[string][][]uint32{}
+	for _, path := range paths {
+		chunks[path] = d.UpdatedChunks[path]
+	}
+	return chunks, true
+}
+
+// manifestsChanged counts the manifests that only one of two snapshots has.
+func (db *DB) manifestsChanged(ctx context.Context, from icechunk.SnapshotID, to *icechunk.Session) (int, error) {
+	s, err := db.repo.Snapshot(ctx, from)
+	if err != nil {
+		return 0, err
+	}
+	old, err := s.ManifestFiles()
+	if err != nil {
+		return 0, err
+	}
+	files, err := to.Snapshot().ManifestFiles()
+	if err != nil {
+		return 0, err
+	}
+	n, had := len(old), map[icechunk.ManifestID]bool{}
+	for _, m := range old {
+		had[m.ID] = true
+	}
+	for _, m := range files {
+		if had[m.ID] {
+			n--
+		} else {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // chunkIdent is what identifies a chunk's bytes.

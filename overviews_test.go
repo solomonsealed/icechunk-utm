@@ -1,17 +1,21 @@
 package utmdb
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/icezarr"
+	"github.com/solomonsealed/icechunk-go/storage"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
 )
@@ -20,7 +24,7 @@ import (
 // comparing two repositories bit for bit.
 func dump(t *testing.T, db *DB, layer string, levels []space.Level, zones []space.Zone) map[string][]byte {
 	t.Helper()
-	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch("main"))
+	s, err := db.repo.ReadonlySession(ctx, icechunk.AtBranch(db.Branch))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +153,207 @@ func TestRebuildAfterErase(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Errorf("%s still has chunk %v", lv, e.Coords)
+		}
+	}
+}
+
+// spreadLayer is a layer for patches far enough apart to be in a manifest each.
+var spreadLayer = Layer{Name: "surface", DataType: "uint8", Fill: uint8(255), Native: space.M10, SpatialChunk: 250, Zones: []space.Zone{33}}
+
+// patchAt is a patch about 2 km wide, at one of these places.
+func patchAt(place int, v float64) Patch {
+	lat := 30 + 2*float64(place)
+	return Patch{Layer: "surface", Source: flatSource{space.Box{West: 15, South: lat, East: 15.02, North: lat + 0.02}, v}}
+}
+
+// flatSource answers with one value for the cells of a box.
+type flatSource struct {
+	box space.Box
+	v   float64
+}
+
+func (f flatSource) Bounds(context.Context) (space.Box, error) { return f.box, nil }
+func (f flatSource) Frame() space.Frame                        { return space.Frame{Horizontal: space.WGS84} }
+func (f flatSource) Fill(_ context.Context, w space.Window, dst []float64, valid []bool) error {
+	for i := range w.Len() {
+		dst[i], valid[i] = f.v, true
+	}
+	return nil
+}
+
+// metadataStore counts the manifests and transaction logs read.
+type metadataStore struct {
+	*storage.Memory
+	manifests, logs atomic.Int64
+}
+
+func (c *metadataStore) Get(ctx context.Context, key string, o *storage.GetOptions) ([]byte, error) {
+	switch {
+	case strings.HasPrefix(key, "manifests/"):
+		c.manifests.Add(1)
+	case strings.HasPrefix(key, "transactions/"):
+		c.logs.Add(1)
+	}
+	return c.Memory.Get(ctx, key, o)
+}
+
+// After a patch of one cell, a rebuild reads the patch's transaction log and the
+// manifests of the chunks it rebuilds, however many manifests the layer has.
+func TestRebuildReadsLogs(t *testing.T) {
+	read := func(places int) (rebuilt int, manifests, logs int64) {
+		st := &metadataStore{Memory: storage.NewMemory(nil)}
+		db, err := Create(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateLayer(ctx, spreadLayer); err != nil {
+			t.Fatal(err)
+		}
+		var patches []Patch
+		for i := range places {
+			patches = append(patches, patchAt(i, 5))
+		}
+		if _, err := db.Update(ctx, nil, patches...); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.RebuildOverviews(ctx, "surface", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Update(ctx, nil, patchAt(1, 6)); err != nil {
+			t.Fatal(err)
+		}
+		if db, err = Open(ctx, st, nil); err != nil { // with nothing cached
+			t.Fatal(err)
+		}
+		st.manifests.Store(0)
+		st.logs.Store(0)
+		res, err := db.RebuildOverviews(ctx, "surface", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Chunks[33], st.manifests.Load(), st.logs.Load()
+	}
+	_, few, _ := read(2)
+	rebuilt, many, logs := read(12)
+	if rebuilt == 0 || many != few || logs != 1 {
+		t.Errorf("%d chunks rebuilt from %d manifests and %d logs, and with 2 manifests in the layer, from %d manifests", rebuilt, many, logs, few)
+	}
+}
+
+// Whatever happened since the last rebuild, the next one leaves the overviews
+// that a rebuild from nothing makes.
+func TestRebuildAfterAnyHistory(t *testing.T) {
+	st := storage.NewMemory(nil)
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	never := newDB(t) // takes the same updates, and is never rebuilt
+	other := spreadLayer
+	other.Name = "other"
+	for _, d := range []*DB{db, never} {
+		for _, l := range []Layer{spreadLayer, other} {
+			if err := d.CreateLayer(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	update := func(patches ...Patch) icechunk.SnapshotID {
+		t.Helper()
+		if _, err := never.Update(ctx, nil, patches...); err != nil {
+			t.Fatal(err)
+		}
+		res, err := db.Update(ctx, nil, patches...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Snapshot
+	}
+	var others []Patch
+	for i := range 12 {
+		p := patchAt(i, 1)
+		p.Layer = "other"
+		others = append(others, p)
+	}
+	branch := icechunk.AtBranch("branch")
+	for i, step := range []struct {
+		name string
+		do   func()
+		opts *OverviewOptions
+	}{
+		{"a first rebuild", func() { update(patchAt(0, 5), patchAt(1, 5), patchAt(2, 5), patchAt(3, 5), patchAt(4, 5)) }, nil},
+		{"a changed and a deleted chunk", func() {
+			update(patchAt(0, 6))
+			update(patchAt(1, math.NaN()))
+		}, nil},
+		{"an update that landed during a rebuild", func() {
+			update(patchAt(2, 6))
+			landed := false
+			if _, err := db.RebuildOverviews(ctx, "surface", &OverviewOptions{Progress: func(space.Zone, space.Level) {
+				if !landed {
+					landed = true
+					update(patchAt(3, 6))
+				}
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			update(patchAt(4, 6))
+		}, nil},
+		{"rewritten manifests", func() {
+			update(patchAt(0, 7))
+			if _, err := db.repo.RewriteManifests(ctx, "main", "rewrite", nil); err != nil {
+				t.Fatal(err)
+			}
+			update(patchAt(1, 7))
+		}, nil},
+		{"a lost transaction log", func() {
+			id := update(patchAt(2, 7))
+			if err := st.Delete(ctx, "transactions/"+id.String()); err != nil {
+				t.Fatal(err)
+			}
+		}, nil},
+		{"since a snapshot of another branch", func() {
+			tip, err := db.repo.LookupBranch(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.repo.CreateBranch(ctx, "branch", tip); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (&DB{repo: db.repo, Branch: "branch"}).Update(ctx, nil, others[0]); err != nil {
+				t.Fatal(err)
+			}
+			update(patchAt(3, 7))
+		}, &OverviewOptions{Since: &branch}},
+		{"a longer log for another layer", func() {
+			update(others...)
+			update(patchAt(4, 7))
+		}, nil},
+		{"more commits than manifests", func() {
+			for i := range 12 {
+				update(patchAt(i%3, float64(i)))
+			}
+		}, nil},
+	} {
+		step.do()
+		if _, err := db.RebuildOverviews(ctx, "surface", step.opts); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		tip, err := never.repo.LookupBranch(ctx, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := &DB{repo: never.repo, Branch: fmt.Sprint("full-", i)}
+		if err := full.repo.CreateBranch(ctx, full.Branch, tip); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := full.RebuildOverviews(ctx, "surface", nil); err != nil {
+			t.Fatal(err)
+		}
+		got := dump(t, db, "surface", space.M10.Overviews(), spreadLayer.Zones)
+		want := dump(t, full, "surface", space.M10.Overviews(), spreadLayer.Zones)
+		if len(want) == 0 || !maps.EqualFunc(got, want, slices.Equal[[]byte]) {
+			t.Errorf("%s: the %d overview chunks differ from the %d of a rebuild from nothing", step.name, len(got), len(want))
 		}
 	}
 }
