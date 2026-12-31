@@ -20,6 +20,7 @@ import (
 	"github.com/solomonsealed/icechunk-go/storage"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
+	"github.com/solomonsealed/icechunk-utm/warp"
 	zarr "github.com/solomonsealed/zarr-go"
 )
 
@@ -1592,6 +1593,102 @@ func TestMosaic(t *testing.T) {
 		if worst > 0.02 {
 			t.Errorf("worst difference %g m", worst)
 		}
+	}
+}
+
+// A mosaic reads the coarsest level no larger than the target's cells, whatever
+// the CRS's units and its scale at the target.
+func TestMosaicLevel(t *testing.T) {
+	crs := func(s string) *geozarr.CRS {
+		parse := geozarr.CRSFromCode
+		if strings.HasPrefix(s, "+") {
+			parse = geozarr.ParseProjString
+		}
+		c, err := parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	around := func(code string, lon, lat, cell float64) space.Grid { // 100 × 100 cells
+		c := crs(code)
+		x, y, err := c.Forward(lon, lat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return space.Grid{CRS: c, Transform: geozarr.Affine{cell, 0, x - 50*cell, 0, -cell, y + 50*cell}, Rows: 100, Cols: 100}
+	}
+	const rotated = "+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +a=6378137 +rf=298.257223563"
+	for _, c := range []struct {
+		name     string
+		target   space.Grid
+		want, up space.Level // the level, and how far it may go up for a smaller read
+	}{
+		{"New York, 100 US feet", around("EPSG:2263", -74, 40.7, 100), space.M10, space.M10},
+		{"Oslo, 100 units of Web Mercator", around("EPSG:3857", 10.75, 59.9, 100), space.M50, space.M100},
+		{"Oslo, 0.001°", around("EPSG:4326", 10.75, 59.9, 0.001), space.M50, space.M100},
+		{"Europe on a rotated pole, 0.11°", space.Grid{CRS: crs(rotated), Transform: geozarr.Affine{0.11, 0, -5, 0, -0.11, 5}, Rows: 90, Cols: 90}, space.KM1, space.KM1},
+		{"a zone's own cells", around("EPSG:32632", 9, 45, 100), space.M100, space.M100},
+		{"its cells where they are 99.4 m wide", around("EPSG:32632", 18, 45, 100), space.M100, space.M100},
+		{"its cells south of the equator", around("EPSG:32733", 15, -30, 100), space.M100, space.M100},
+		{"a little less than a level", around("EPSG:32632", 9, 45, 99.9), space.M50, space.M50},
+		{"97 units that are 100.01 m at the pole", around("EPSG:3413", 0, 90, 97), space.M50, space.M50},
+		{"a European grid at Lisbon", around("EPSG:3035", -9.1, 38.7, 100), space.M100, space.M100},
+		{"cells of 100 × 25 m", space.Grid{CRS: crs("EPSG:32632"), Transform: geozarr.Affine{100, 0, 500_000, 0, -25, 5_000_000}, Rows: 100, Cols: 100}, space.M10, space.M100},
+		{"the world, 1°", space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{1, 0, -180, 0, -1, 90}, Rows: 180, Cols: 360}, space.KM1, space.KM1},
+		{"bands around the world", space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{360, 0, -180, 0, -1, 90}, Rows: 180, Cols: 1}, space.KM1, space.KM1},
+		{"a middle beside the globe", space.Grid{CRS: crs("+proj=laea +lat_0=0 +datum=WGS84"), Transform: geozarr.Affine{100_000, 0, 0, 0, -100_000, 0}, Rows: 254, Cols: 254}, space.KM1, space.KM1},
+	} {
+		l := &layerInfo{native: space.M10}
+		if got, up := levelFor(l, c.target), l.levelWithin(unitCell(c.target)); got != c.want || up != c.up {
+			t.Errorf("%s: %s, up to %s, want %s, up to %s", c.name, got, up, c.want, c.up)
+		}
+	}
+}
+
+// Near a pole a cell of longitude and latitude is a sliver. The level that fits
+// its width can have more cells than one read holds, and the next one is read.
+func TestMosaicLevelTooLarge(t *testing.T) {
+	db := newDB(t)
+	if err := db.CreateLayer(ctx, Layer{Name: "surface", DataType: "float32", Native: space.M1, Zones: []space.Zone{space.UPSNorth}}); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: -0.01, South: 84.999, East: 0.01, North: 85.001}
+	if _, err := db.Update(ctx, nil, Patch{Layer: "surface", Source: source.Func{Box: box, At: always}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RebuildOverviews(ctx, "surface", nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.Reader(ctx, icechunk.AtBranch("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cells of 4.7 × 54 m.
+	const d, size = 0.000483, 520
+	target := space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{d, 0, -d * size / 2, 0, -d, 85 + d*size/2}, Rows: size, Cols: size}
+	if _, err := r.Mosaic(ctx, "surface", target, &MosaicOptions{Level: space.M1}); !errors.Is(err, warp.ErrTooLarge) {
+		t.Fatalf("at 1 m: %v", err)
+	}
+	got, err := r.Mosaic(ctx, "surface", target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := r.Mosaic(ctx, "surface", target, &MosaicOptions{Level: space.M5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := 0
+	for i := range got {
+		if !math.IsNaN(got[i]) {
+			cells++
+		}
+		if math.Float64bits(got[i]) != math.Float64bits(want[i]) {
+			t.Fatalf("cell %d: %g, want %g as at 5 m", i, got[i], want[i])
+		}
+	}
+	if cells == 0 {
+		t.Error("no cell has a value")
 	}
 }
 
