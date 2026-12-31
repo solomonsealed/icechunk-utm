@@ -40,7 +40,8 @@ var ErrTooLarge = errors.New("warp: too many raster cells for one read")
 
 // A Raster is what Fill samples.
 type Raster struct {
-	// Grid is the raster's lattice.
+	// Grid is the raster's lattice. In longitude and latitude it can start at
+	// any meridian, and a global raster's last column can repeat its first.
 	Grid space.Grid
 	// Read returns a block of raster cells, row-major, NaN where there is no
 	// data. It must be safe for concurrent use.
@@ -189,7 +190,7 @@ type mapping struct {
 	lonlat  bool    // the raster has longitude and latitude coordinates
 	lonRef  float64 // the grid centre's longitude
 	lonBase float64 // the same longitude, near the raster's
-	period  int     // raster columns per 360°, if the raster wraps
+	period  int     // raster columns per 360°, 0 if longitude isn't along them
 	step    int
 	sameCRS bool
 }
@@ -219,9 +220,9 @@ func newMapping(r *Raster, g space.Grid) (*mapping, error) {
 		// from 0 to 360, or past 180.
 		mx, _ := r.Grid.Transform.Apply(float64(r.Grid.Cols)/2, float64(r.Grid.Rows)/2)
 		f.lonBase = mx + space.WrapLon(f.lonRef-mx)
-		w := math.Abs(r.Grid.Transform[0]) * float64(r.Grid.Cols)
-		if math.Abs(w-360) < math.Abs(r.Grid.Transform[0])/2 {
-			f.period = r.Grid.Cols
+		// A full turn to the east is this many columns further on, in the same row.
+		if turn := math.Round(360 * math.Abs(inv[0])); turn < 1<<53 && 360*math.Abs(inv[3]) < 0.5 {
+			f.period = int(turn)
 		}
 	}
 	return f, nil
@@ -376,16 +377,26 @@ func invert(t geozarr.Affine) ([6]float64, error) {
 type block struct {
 	row, col   int
 	rows, cols int
-	period     int // set when the block holds every column of a wrapping raster
+	period     int // set when the block holds every column of the raster
 	data       []float64
 }
 
+// readBlock reads the raster cells in a range of positions. A longitude is also
+// a column a full turn further on, so a range that goes past one edge of a
+// global raster goes on at the other. The raster can lack a few columns of the
+// turn, which hold no data. It can also have more than a turn: in a
+// grid-registered one the last column repeats the first.
 func readBlock(ctx context.Context, r *Raster, f *mapping, umin, umax, vmin, vmax float64) (*block, error) {
 	row0 := max(int(math.Floor(vmin)), 0)
 	row1 := min(int(math.Ceil(vmax))+1, r.Grid.Rows)
 	col0, col1 := int(math.Floor(umin)), int(math.Ceil(umax))+1
-	if f.period == 0 {
-		col0, col1 = max(col0, 0), min(col1, r.Grid.Cols)
+	cols, period := r.Grid.Cols, 0
+	switch {
+	case f.period == 0 || cols < f.period && col0 >= cols-f.period && col1 <= f.period:
+		// No column a turn away is in the range.
+		col0, col1 = max(col0, 0), min(col1, cols)
+	case col1-col0 >= min(cols, f.period):
+		col0, col1, period = 0, cols, f.period
 	}
 	if row0 >= row1 || col0 >= col1 {
 		return nil, nil
@@ -394,31 +405,37 @@ func readBlock(ctx context.Context, r *Raster, f *mapping, umin, umax, vmin, vma
 	if limit == 0 {
 		limit = MaxReadCells
 	}
-	b := &block{row: row0, col: col0, rows: row1 - row0, cols: col1 - col0}
-	if f.period > 0 && b.cols >= f.period {
-		b.cols, b.period = f.period, f.period
-	}
+	b := &block{row: row0, col: col0, rows: row1 - row0, cols: col1 - col0, period: period}
 	if b.rows*b.cols > limit {
 		return nil, fmt.Errorf("%w: %d × %d", ErrTooLarge, b.rows, b.cols)
 	}
-	if f.period == 0 || b.period > 0 {
-		start := col0
-		if b.period > 0 {
-			start = 0
-			b.col = 0
-		}
-		data, err := r.Read(ctx, row0, start, b.rows, b.cols)
+	if col0 >= 0 && col1 <= cols {
+		data, err := r.Read(ctx, row0, col0, b.rows, b.cols)
 		if err != nil {
 			return nil, err
 		}
 		b.data = data
 		return b, nil
 	}
-	// A wrapping raster, across its edge: up to two reads.
+	// Past an edge: a read on each side of it. Columns that the raster has are
+	// read as they are, also where one repeats another.
 	b.data = make([]float64, b.rows*b.cols)
+	for i := range b.data {
+		b.data[i] = math.NaN()
+	}
 	for c := 0; c < b.cols; {
-		start := mod(col0+c, f.period)
-		n := min(b.cols-c, f.period-start)
+		start, n := col0+c, b.cols-c
+		if start < 0 {
+			n = min(n, -start)
+		}
+		if start < 0 || start >= cols {
+			start = mod(start, f.period)
+		}
+		if start >= cols { // columns that the raster lacks
+			c += min(n, f.period-start)
+			continue
+		}
+		n = min(n, cols-start)
 		data, err := r.Read(ctx, row0, start, b.rows, n)
 		if err != nil {
 			return nil, err
@@ -442,7 +459,7 @@ func mod(a, n int) int {
 // at returns a raster cell, NaN outside the block.
 func (b *block) at(row, col int) float64 {
 	r, c := row-b.row, col-b.col
-	if b.period > 0 {
+	if b.period > 0 && (c < 0 || c >= b.cols) {
 		c = mod(c, b.period)
 	}
 	if r < 0 || c < 0 || r >= b.rows || c >= b.cols {

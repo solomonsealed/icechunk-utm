@@ -125,44 +125,103 @@ func lonLatGrid(west, north, d float64, rows, cols int) space.Grid {
 	return space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{d, 0, west, 0, -d, north}, Rows: rows, Cols: cols}
 }
 
-// A global raster wraps: a window across the antimeridian reads both of its edges.
+// A global raster wraps: a window across its edge reads both sides, wherever
+// its columns start, at the antimeridian or at Greenwich, and whether its last
+// column repeats the first or not.
 func TestAcrossTheAntimeridian(t *testing.T) {
 	const d = 0.5
-	g := lonLatGrid(-180, 90, d, 360, 720)
-	vals := make([]float64, g.Rows*g.Cols)
 	surface := func(lon, lat float64) float64 {
 		return 100*math.Sin(lon*math.Pi/180) + 50*math.Cos(lat*math.Pi/180)
 	}
-	for r := range g.Rows {
-		for c := range g.Cols {
-			vals[r*g.Cols+c] = surface(-180+(float64(c)+0.5)*d, 90-(float64(r)+0.5)*d)
+	for _, c := range []struct {
+		name  string
+		first float64 // longitude of the first column's centre
+		cols  int
+	}{
+		{"-180 to 180, centres inside", -180 + d/2, 720},
+		{"0 to 360, centres inside", d / 2, 720},
+		{"-180 to 179.5", -180, 720},
+		{"0 to 359.5", 0, 720},
+		{"-180 to 180, the last repeats the first", -180, 721},
+		{"0 to 360, the last repeats the first", 0, 721},
+		{"-180 to 180.5, two repeat", -180, 722},
+	} {
+		for _, east := range []bool{true, false} { // the order of the columns
+			step, first := d, c.first
+			if !east {
+				step, first = -d, c.first+float64(c.cols-1)*d
+			}
+			g := space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{step, 0, first - step/2, 0, -d, 5}, Rows: 20, Cols: c.cols}
+			vals := make([]float64, g.Rows*g.Cols)
+			for i := range vals {
+				vals[i] = surface(g.Centre(i/g.Cols, i%g.Cols))
+			}
+			for _, at := range []struct {
+				zone space.Zone
+				lon  float64
+			}{{1, 180}, {60, 180}, {30, 0}, {31, 0}} {
+				x, y, err := at.zone.CRS().Forward(at.lon, 0.25)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row, col, ok := space.Layout{Zone: at.zone, Level: space.KM1}.CellOf(x, y)
+				if !ok {
+					t.Fatal("outside")
+				}
+				// Two raster columns on either side.
+				w := space.Window{Zone: at.zone, Level: space.KM1, Row: row - 20, Col: col - 111, Rows: 40, Cols: 222}
+				grid := w.Grid()
+				dst, valid := make([]float64, w.Len()), make([]bool, w.Len())
+				if err := Fill(context.Background(), memoryRaster(g, vals), Bilinear, grid, nil, dst, valid); err != nil {
+					t.Fatal(err)
+				}
+				for i := range dst {
+					lon, lat, _ := grid.CRS.Inverse(grid.Centre(i/grid.Cols, i%grid.Cols))
+					if want := surface(lon, lat); !valid[i] || math.Abs(dst[i]-want) > 0.05 {
+						t.Fatalf("%s (eastward %v), zone %s at %g, %g: %g (valid %v), want %g", c.name, east, at.zone, lon, lat, dst[i], valid[i], want)
+					}
+				}
+			}
 		}
 	}
-	r := memoryRaster(g, vals)
-	for _, z := range []space.Zone{1, 60} {
-		x, y, err := z.CRS().Forward(180, 0.25)
-		if err != nil {
-			t.Fatal(err)
-		}
-		row, col, ok := space.Layout{Zone: z, Level: space.KM1}.CellOf(x, y)
-		if !ok {
-			t.Fatal("outside")
-		}
-		w := space.Window{Zone: z, Level: space.KM1, Row: row - 20, Col: col - 20, Rows: 40, Cols: 40}
-		grid := w.Grid()
-		dst := make([]float64, w.Len())
-		valid := make([]bool, w.Len())
-		if err := Fill(context.Background(), r, Bilinear, grid, nil, dst, valid); err != nil {
-			t.Fatal(err)
-		}
-		for i := range dst {
-			if !valid[i] {
-				t.Fatalf("zone %s: cell %d invalid", z, i)
+}
+
+// A raster that lacks a column of the circle doesn't close: the gap stays empty,
+// also next to its edges, and what lies beyond it is there.
+func TestAlmostGlobal(t *testing.T) {
+	const d = 0.5
+	for _, first := range []float64{-180, 0.5} { // the gap is east of 179.5°E, or of 0°
+		g := lonLatGrid(first-d/2, 10, d, 40, 719)
+		vals := make([]float64, g.Rows*g.Cols)
+		for i := range vals {
+			vals[i] = 7
+			if i%g.Cols > g.Cols/2 {
+				vals[i] = 9
 			}
-			cx, cy := grid.Centre(i/grid.Cols, i%grid.Cols)
-			lon, lat, _ := grid.CRS.Inverse(cx, cy)
-			if want := surface(lon, lat); math.Abs(dst[i]-want) > 0.05 {
-				t.Fatalf("zone %s cell %d at %g, %g: %g, want %g", z, i, lon, lat, dst[i], want)
+		}
+		west, east := first-1.5*d, first-d/2 // of the gap
+		for _, z := range []space.Zone{space.ZoneOf(west, 0), space.ZoneOf(east+1, 0)} {
+			x, y, _ := z.CRS().Forward((west+east)/2, 0)
+			row, col, _ := space.Layout{Zone: z, Level: space.KM1}.CellOf(x, y)
+			w := space.Window{Zone: z, Level: space.KM1, Row: row - 20, Col: col - 100, Rows: 40, Cols: 200}
+			grid := w.Grid()
+			dst, valid := make([]float64, w.Len()), make([]bool, w.Len())
+			if err := Fill(context.Background(), memoryRaster(g, vals), Bilinear, grid, nil, dst, valid); err != nil {
+				t.Fatal(err)
+			}
+			for i := range dst {
+				lon, _, _ := grid.CRS.Inverse(grid.Centre(i/grid.Cols, i%grid.Cols))
+				off := space.WrapLon(lon - (west+east)/2) // from the middle of the gap
+				if math.Abs(math.Abs(off)-d/2) < 0.01 {
+					continue // on an edge
+				}
+				want := 9.0
+				if off > 0 {
+					want = 7
+				}
+				if in := math.Abs(off) > d/2; valid[i] != in || in && math.Abs(dst[i]-want) > 1e-9 {
+					t.Fatalf("zone %s, gap from %g to %g: %g (valid %v) at %g", z, west, east, dst[i], valid[i], lon)
+				}
 			}
 		}
 	}
