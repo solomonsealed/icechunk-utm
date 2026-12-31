@@ -16,7 +16,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sync"
+	"sync/atomic"
 
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
 	icechunk "github.com/solomonsealed/icechunk-go"
@@ -271,8 +271,7 @@ type Runner struct {
 	// Service names what ran the job in its commit's metadata.
 	Service string
 
-	mu sync.Mutex
-	db *utmdb.DB
+	db atomic.Pointer[utmdb.DB] // the grid, once a request has opened it
 }
 
 // An Outcome is what a job did.
@@ -348,11 +347,13 @@ func (r *Runner) Cell(ctx context.Context, layer string, lon, lat float64) (floa
 
 // open opens the grid, keeping it for later jobs, and creates it if create
 // is set and the storage holds no repository.
+//
+// Requests that come before the grid is open each open it, and go on with the
+// one that was ready first. They can't wait for each other: a Worker's request
+// that waits for another one's I/O never gets an answer (see cfworker.Serve).
 func (r *Runner) open(ctx context.Context, create bool) (*utmdb.DB, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.db != nil {
-		return r.db, nil
+	if db := r.db.Load(); db != nil {
+		return db, nil
 	}
 	db, err := utmdb.Open(ctx, r.Grid, r.Options)
 	if errors.Is(err, icechunk.ErrRepositoryNotFound) {
@@ -364,8 +365,8 @@ func (r *Runner) open(ctx context.Context, create bool) (*utmdb.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.db = db
-	return db, nil
+	r.db.CompareAndSwap(nil, db)
+	return r.db.Load(), nil
 }
 
 func (r *Runner) createLayer(ctx context.Context, l *Layer) (*Outcome, error) {
