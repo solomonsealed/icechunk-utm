@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,22 +24,43 @@ import (
 	zarr "github.com/solomonsealed/zarr-go"
 )
 
+const (
+	repoFile = "repo"    // Icechunk replaces it to commit
+	chunkDir = "chunks/" // most of the files, and nearly all of the bytes
+	maxSyncs = 16        // chunks on their way to the disk at once
+)
+
 // localBudget counts every repository file, including abandoned objects on
 // resume. A Put reserves the whole new file before the local writer creates
 // its temporary copy, even when replacing an existing object.
+//
+// A later run skips the zones that repo names, so repo may only name what a
+// power cut can't take away. Before repo is replaced, every file put earlier
+// is on the disk, and so are the directories that hold their names.
 type localBudget struct {
 	*storage.Local
-	mu    sync.Mutex
-	sizes map[string]int64
-	bytes int64
-	caps  limits
+	root    string
+	mu      sync.Mutex
+	sizes   map[string]int64
+	bytes   int64
+	caps    limits
+	dirs    map[string]bool // every directory, true if it has names to sync
+	dirSize int64           // of the directory of chunks, when it last grew
+	synced  chan error      // results of the chunk syncs in the background
+	syncing int             // how many of those are still to be received
+	failed  error           // the write that failed, after which nothing is written
 }
 
 func openBudget(path string, caps limits) (*localBudget, error) {
-	b := &localBudget{Local: storage.NewLocal(path), sizes: map[string]int64{}, caps: caps}
+	b := &localBudget{Local: storage.NewLocal(path), root: path, sizes: map[string]int64{}, caps: caps,
+		dirs: map[string]bool{}, synced: make(chan error, maxSyncs)}
 	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return err
+		}
+		if d.IsDir() {
+			b.dirs[p] = true // an earlier run may have stopped before it synced them
+			return nil
 		}
 		st, err := d.Info()
 		if err != nil {
@@ -77,15 +100,195 @@ func (b *localBudget) Put(ctx context.Context, key string, data []byte, opts *st
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if b.failed != nil {
+		return "", b.failed
+	}
 	if int64(len(data)) > b.caps.OutputBytes-b.bytes || len(b.sizes) >= b.caps.Objects {
 		return "", fmt.Errorf("repository byte or object cap would be exceeded writing %s", key)
 	}
-	version, err := b.Local.Put(ctx, key, data, opts)
-	if err == nil {
-		b.bytes += int64(len(data)) - b.sizes[key]
-		b.sizes[key] = int64(len(data))
+	version, err := b.write(ctx, key, data, opts)
+	if err != nil {
+		// The system reports a write that the disk refused only once. Another
+		// sync would succeed without the data, so there must not be one.
+		if !errors.Is(err, storage.ErrPreconditionFailed) {
+			b.failed = err
+		}
+		return "", err
 	}
-	return version, err
+	b.bytes += int64(len(data)) - b.sizes[key]
+	b.sizes[key] = int64(len(data))
+	return version, nil
+}
+
+// write is Local.Put with the syncs that let repo name the file. The caller
+// holds the lock.
+func (b *localBudget) write(ctx context.Context, key string, data []byte, opts *storage.PutOptions) (string, error) {
+	if strings.HasPrefix(key, chunkDir) {
+		// Nobody misses a chunk until repo names it. So the disk takes the
+		// chunks in the background, and the workers don't wait for each one.
+		version, err := b.Local.Put(ctx, key, data, opts)
+		if err != nil {
+			return "", err
+		}
+		file := b.file(key)
+		dir := filepath.Dir(file)
+		b.named(dir)
+		st, err := os.Stat(dir)
+		if err != nil {
+			return "", err
+		}
+		// On exFAT a file's sync writes the clusters of its directory, but not
+		// the directory's size. If a power cut leaves the two at odds, Linux
+		// makes the disk read-only at the next new file.
+		grown := st.Size()-b.dirSize >= 4096
+		if grown {
+			b.dirSize = st.Size()
+		}
+		b.syncing++
+		go func() {
+			var err error
+			if grown {
+				err = syncDir(dir)
+			}
+			b.synced <- errors.Join(err, syncPath(file))
+		}()
+		return version, b.receive(maxSyncs - 1)
+	}
+	if key != repoFile {
+		return b.replace(ctx, key, data, opts)
+	}
+	if err := b.flush(); err != nil {
+		return "", err
+	}
+	version, err := b.replace(ctx, key, data, opts)
+	if err != nil {
+		return "", err
+	}
+	return version, b.flush()
+}
+
+// replace is Local.Put for the files that a later run reads. Each is on the
+// disk before it gets its name, so that run finds all of it or nothing.
+func (b *localBudget) replace(ctx context.Context, key string, data []byte, opts *storage.PutOptions) (string, error) {
+	if opts != nil && (opts.IfMatch != "" || opts.IfNotExists) {
+		unlock, err := lockWriters(b.root)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		_, current, err := b.GetVersion(ctx, key)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return "", err
+		}
+		if opts.IfNotExists && err == nil || opts.IfMatch != "" && opts.IfMatch != current {
+			return "", fmt.Errorf("%w: %s", storage.ErrPreconditionFailed, key)
+		}
+	}
+	next := path.Join(path.Dir(key), ".tmp-"+rand.Text())
+	version, err := b.Local.Put(ctx, next, data, nil)
+	if err != nil {
+		return "", err
+	}
+	if err := syncPath(b.file(next)); err != nil {
+		return "", err
+	}
+	b.named(filepath.Dir(b.file(key)))
+	return version, os.Rename(b.file(next), b.file(key))
+}
+
+func (b *localBudget) file(key string) string {
+	return filepath.Join(b.root, filepath.FromSlash(key))
+}
+
+// named notes a new name in dir, and dir's own name if dir is new.
+func (b *localBudget) named(dir string) {
+	if _, known := b.dirs[dir]; !known {
+		b.named(filepath.Dir(dir))
+	}
+	b.dirs[dir] = true
+}
+
+// flush returns once every file that was put is on the disk with its name.
+func (b *localBudget) flush() error {
+	if err := b.receive(0); err != nil {
+		return err
+	}
+	for dir, changed := range b.dirs {
+		if changed {
+			if err := syncDir(dir); err != nil {
+				return err
+			}
+			b.dirs[dir] = false
+		}
+	}
+	return nil
+}
+
+// receive waits until at most n chunks are on their way to the disk.
+func (b *localBudget) receive(n int) error {
+	var err error
+	for ; b.syncing > n; b.syncing-- {
+		err = errors.Join(err, <-b.synced)
+	}
+	return err
+}
+
+// syncPath writes a file to the disk. Windows wants it open for writing.
+func syncPath(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncFile(f), f.Close())
+}
+
+// syncFile writes an open file, or the names in an open directory, to the
+// disk. Tests replace it to see what a power cut would leave.
+var syncFile = (*os.File).Sync
+
+// restoreRepo repairs what a power cut during a commit can do on exFAT. That
+// file system replaces a file in two steps, so there may be no repo or two of
+// them, and which of two a program finds can change with the next mount.
+// Icechunk copies repo to overwritten/ before each commit. Going back to the
+// newest copy undoes only the commit that was cut off.
+func (b *localBudget) restoreRepo(ctx context.Context) error {
+	entries, err := os.ReadDir(b.root)
+	if err != nil {
+		return err
+	}
+	repos := 0
+	for _, e := range entries {
+		if e.Name() == repoFile {
+			repos++
+		}
+	}
+	if repos == 1 {
+		return nil
+	}
+	newest := ""
+	for key := range b.sizes {
+		// The names count down, so the newest copy sorts first.
+		if strings.HasPrefix(key, "overwritten/repo.") && (newest == "" || key < newest) {
+			newest = key
+		}
+	}
+	if newest == "" {
+		return nil // a new repository
+	}
+	data, err := b.Get(ctx, newest, nil)
+	if err != nil {
+		return err
+	}
+	for range repos {
+		aside := ".tmp-" + rand.Text()
+		if err := os.Rename(b.file(repoFile), b.file(aside)); err != nil {
+			return err
+		}
+		b.sizes[aside] = 0 // its bytes are counted already
+	}
+	delete(b.sizes, repoFile)
+	_, err = b.Put(ctx, repoFile, data, nil)
+	return err
 }
 
 func (b *localBudget) Delete(ctx context.Context, key string) error {
@@ -129,7 +332,7 @@ func claimRepository(path string, lock []byte, caps limits, full bool) (*localBu
 			return nil, nil, err
 		}
 		_, writeErr := f.Write(lock)
-		if err := errors.Join(writeErr, f.Close()); err != nil {
+		if err := errors.Join(writeErr, syncFile(f), f.Close(), syncDir(filepath.Dir(path))); err != nil {
 			return nil, nil, err
 		}
 	case err != nil:
@@ -145,6 +348,9 @@ func claimRepository(path string, lock []byte, caps limits, full bool) (*localBu
 		if err != nil || !bytes.Equal(prior, lock) {
 			return nil, nil, fmt.Errorf("existing repository has a different ingest plan")
 		}
+		// Older versions of this command left it to the system when their files
+		// reached the disk, and the last ones may still be in memory.
+		syncSystem()
 	}
 	var release func() error
 	if full {
@@ -159,7 +365,8 @@ func claimRepository(path string, lock []byte, caps limits, full bool) (*localBu
 	if err != nil {
 		return nil, nil, errors.Join(err, release())
 	}
-	return b, release, nil
+	// A run that stops early may still have chunks on their way to the disk.
+	return b, func() error { return errors.Join(b.receive(0), release()) }, nil
 }
 
 func lockDirectory(path string) (func() error, error) {
@@ -495,6 +702,9 @@ func executePlan(ctx context.Context, path string, p *ingestPlan, lock []byte, s
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, release()) }()
+	if err := st.restoreRepo(ctx); err != nil {
+		return nil, err
+	}
 	progress.repository(st)
 	hash := digest(lock)
 	result = &runResult{PlanSHA256: hash}
