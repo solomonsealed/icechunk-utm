@@ -27,7 +27,7 @@ Every route needs `Authorization: Bearer $JOBS_TOKEN`.
 
 | Route | Answer |
 | --- | --- |
-| `POST /jobs` | Checks a job, records it as queued and queues it: 202. 400 if it can't run as written, 409 if that id is queued, running or done (one that failed or died can be sent again) |
+| `POST /jobs` | Checks a job, records it as queued and queues it: 202. 400 if it can't run as written, 409 if that id is running or done, or queued as another job. One that failed or died can be sent again, and so can the same job while it is queued |
 | `GET /jobs/<id>` | The job's record: status, attempts, outcome or error, times |
 | `GET /cell?layer=…&lon=…&lat=…` | One cell's value at the tip, for checking what jobs did |
 | `POST /diag/rate?n=10[&tries=1][&concurrent=1]` | Writes one key of the bucket n times, in a row or at once, and reports each write's time and error: how R2 limits writes to one key, and whether the retries get past it |
@@ -48,8 +48,12 @@ A job, in full (`job/job.go` documents each field):
 
 A job's statuses: `queued`, `running`, `retrying`, then `done`, `failed` or `dead`.
 
+- **Queued:** a request that ends early, for example because the client went
+  away, can leave a job queued that never reached the queue. If a job doesn't
+  start, send it again. It runs once, however many messages it has.
 - **Failed:** the job can't run as written: a bad layer, frame or zone, a
   missing source, or more than `MAX_CHUNKS` chunks. The queue doesn't retry it.
+  A job is also failed if the queue refused its message.
 - **Retried:** anything else, after 10 s × the attempt, or 30 s when R2
   throttled the job.
 - **Dead:** after 5 retries, the dead-letter queue's consumer marks the job dead.

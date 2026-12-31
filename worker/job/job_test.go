@@ -366,8 +366,8 @@ func TestLog(t *testing.T) {
 	}
 
 	d := &Delivery{Log: l, Job: j, Attempt: 1}
-	if err := d.Start(ctx, t0.Add(time.Second)); err != nil {
-		t.Fatal(err)
+	if run, err := d.Start(ctx, t0.Add(time.Second)); err != nil || !run {
+		t.Fatal(run, err)
 	}
 	if r, _ := l.Get(ctx, j.ID); r.Status != Running || r.Attempts != 1 || !r.Queued.Equal(t0) {
 		t.Errorf("started: %+v", r)
@@ -381,8 +381,8 @@ func TestLog(t *testing.T) {
 	}
 
 	d = &Delivery{Log: l, Job: j, Attempt: 2}
-	if err := d.Start(ctx, t0.Add(time.Minute)); err != nil {
-		t.Fatal(err)
+	if run, err := d.Start(ctx, t0.Add(time.Minute)); err != nil || !run {
+		t.Fatal(run, err)
 	}
 	retry, err = d.Finish(ctx, t0.Add(time.Minute+time.Second), &Outcome{Snapshot: "S"}, nil)
 	if err != nil || retry {
@@ -404,8 +404,8 @@ func TestLog(t *testing.T) {
 	// up on is dead, even with no record from the service.
 	bad := parse(t, `{"id": "bad", "update": {"layer": "nope", "source": {"plane": {"box": [0, 0, 1, 1]}}}}`)
 	d = &Delivery{Log: l, Job: bad, Attempt: 1}
-	if err := d.Start(ctx, t0); err != nil {
-		t.Fatal(err)
+	if run, err := d.Start(ctx, t0); err != nil || !run {
+		t.Fatal(run, err)
 	}
 	if retry, err := d.Finish(ctx, t0, nil, utmdb.ErrNoLayer); err != nil || retry {
 		t.Errorf("failed: retry %v, %v", retry, err)
@@ -423,4 +423,113 @@ func TestLog(t *testing.T) {
 	if r, err := l.Get(ctx, "never"); r != nil || err != nil {
 		t.Errorf("no record: %+v, %v", r, err)
 	}
+}
+
+// between runs something once between a request's read of a record and what
+// the request does next.
+type between struct {
+	storage.Writer
+	run func()
+}
+
+func (b *between) GetVersion(ctx context.Context, key string) ([]byte, string, error) {
+	data, version, err := b.Writer.GetVersion(ctx, key)
+	if f := b.run; f != nil {
+		b.run = nil
+		f()
+	}
+	return data, version, err
+}
+
+// Whatever happens to its message, a job runs once, its record says how it is,
+// and it can be sent again unless it runs or is done.
+func TestSubmit(t *testing.T) {
+	refused := errors.New("Queue send failed: Too Many Requests")
+	t0 := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	j := parse(t, layerJob)
+	taken := func() error { return nil }
+	setup := func() (Log, *between, func() *Delivery) {
+		st := &between{Writer: storage.NewMemory(nil)}
+		l := Log{Storage: st}
+		return l, st, func() *Delivery {
+			t.Helper()
+			d := &Delivery{Log: l, Job: j, Attempt: 1}
+			if run, err := d.Start(ctx, t0); err != nil || !run {
+				t.Fatalf("delivery: %v, %v", run, err)
+			}
+			return d
+		}
+	}
+	finish := func(d *Delivery) {
+		t.Helper()
+		if _, err := d.Finish(ctx, t0, &Outcome{}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(l Log, want string) {
+		t.Helper()
+		if r, err := l.Get(ctx, j.ID); err != nil || r.Status != want {
+			t.Errorf("the log has %+v (%v), want %s", r, err, want)
+		}
+	}
+	submit := func(l Log, j *Job, send func() error, want bool) {
+		t.Helper()
+		if r, sent, err := l.Submit(ctx, j, t0, send); err != nil || sent != want || r == nil {
+			t.Errorf("submit: %+v, sent %v (%v), want %v", r, sent, err, want)
+		}
+	}
+
+	// The queue refuses the message. The job failed, and can be sent again.
+	l, _, start := setup()
+	if _, _, err := l.Submit(ctx, j, t0, func() error { return refused }); !errors.Is(err, refused) {
+		t.Errorf("refused message: %v", err)
+	}
+	if r, _ := l.Get(ctx, j.ID); r.Status != Failed || r.Error != refused.Error() || r.Finished == nil {
+		t.Errorf("refused message: %+v", r)
+	}
+	submit(l, j, taken, true)
+	check(l, Queued)
+	d := start()
+	submit(l, j, taken, false)
+	finish(d)
+	submit(l, j, taken, false)
+	check(l, Done)
+
+	// The queue takes the message and reports an error all the same. The
+	// delivery has the record by then.
+	l, _, start = setup()
+	if _, _, err := l.Submit(ctx, j, t0, func() error { d = start(); return refused }); !errors.Is(err, refused) {
+		t.Errorf("message taken with an error: %v", err)
+	}
+	check(l, Running)
+	finish(d)
+	check(l, Done)
+
+	// The request ends before it sends the message. The same job can be sent
+	// again, but not another one with its id.
+	l, _, start = setup()
+	if err := l.Put(ctx, &Record{Job: j, Status: Queued, Queued: t0}); err != nil {
+		t.Fatal(err)
+	}
+	submit(l, parse(t, strings.Replace(layerJob, "25m", "50m", 1)), taken, false)
+	submit(l, parse(t, layerJob), taken, true)
+	// If the first message was on its way after all, there are two. The
+	// second one finds the job done.
+	finish(start())
+	if run, err := (&Delivery{Log: l, Job: j, Attempt: 1}).Start(ctx, t0); err != nil || run {
+		t.Errorf("second message of a job that is done: run %v, %v", run, err)
+	}
+	check(l, Done)
+
+	// A delivery starts, or another request sends the job, while this request
+	// is about to.
+	l, st, start := setup()
+	submit(l, j, taken, true)
+	st.run = func() { d = start() }
+	submit(l, j, taken, false)
+	check(l, Running)
+	l, st, _ = setup()
+	st.run = func() { submit(l, j, taken, true) }
+	submit(l, j, taken, false)
+	check(l, Queued)
 }
