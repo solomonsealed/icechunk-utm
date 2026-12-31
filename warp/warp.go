@@ -104,7 +104,7 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 				continue
 			}
 			if k == Nearest {
-				if val := b.at(int(math.Floor(v+0.5)), int(math.Floor(u+0.5))); !math.IsNaN(val) {
+				if val := b.nearest(u, v); !math.IsNaN(val) {
 					dst[i], valid[i] = val, true
 				}
 				continue
@@ -145,7 +145,7 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 							sum += val
 							n++
 						}
-					} else if val := b.at(int(math.Floor(sv+0.5)), int(math.Floor(su+0.5))); !math.IsNaN(val) {
+					} else if val := b.nearest(su, sv); !math.IsNaN(val) {
 						modes = append(modes, val)
 						n++
 					}
@@ -191,6 +191,7 @@ type mapping struct {
 	lonRef  float64 // the grid centre's longitude
 	lonBase float64 // the same longitude, near the raster's
 	period  int     // raster columns per 360°, 0 if longitude isn't along them
+	rest    float64 // what 360° have more than period, if they aren't whole columns
 	step    int
 	sameCRS bool
 }
@@ -221,8 +222,12 @@ func newMapping(r *Raster, g space.Grid) (*mapping, error) {
 		mx, _ := r.Grid.Transform.Apply(float64(r.Grid.Cols)/2, float64(r.Grid.Rows)/2)
 		f.lonBase = mx + space.WrapLon(f.lonRef-mx)
 		// A full turn to the east is this many columns further on, in the same row.
-		if turn := math.Round(360 * math.Abs(inv[0])); turn < 1<<53 && 360*math.Abs(inv[3]) < 0.5 {
-			f.period = int(turn)
+		if turn := 360 * math.Abs(inv[0]); turn < 1<<53 && 360*math.Abs(inv[3]) < 0.5 {
+			f.period = int(math.Round(turn))
+			// Less than a thousandth of a column comes from rounding.
+			if rest := turn - math.Round(turn); math.Abs(rest) > 1e-3 {
+				f.rest = rest
+			}
 		}
 	}
 	return f, nil
@@ -255,6 +260,35 @@ func (f *mapping) pos(col, row float64) (u, v float64, ok bool) {
 	// projection. A position that far off is no position: it doesn't fit an int.
 	const far = 1 << 53
 	return c - 0.5, r - 0.5, math.Abs(c) < far && math.Abs(r) < far
+}
+
+// pastEdge moves a position past the raster's edges to the columns that a block
+// has there. They are whole periods away from the raster's own, and a turn is
+// rest more than a period.
+func (f *mapping) pastEdge(u float64) float64 {
+	last := float64(f.r.Grid.Cols - 1)
+	if f.r.Grid.Cols < f.period {
+		// From the middle of the gap on, the raster's other end is nearer.
+		switch half := (float64(f.period) + f.rest - last) / 2; {
+		case u > last+half:
+			return u - f.rest
+		case u < -half:
+			return u + f.rest
+		}
+		return u
+	}
+	// The raster closes: its last column and its first are 1 + rest apart.
+	switch step := 1 + f.rest; {
+	case u > last+step:
+		return u - f.rest
+	case u > last:
+		return last + (u-last)/step
+	case u < -step:
+		return u + f.rest
+	case u < 0:
+		return u / step
+	}
+	return u
 }
 
 // reach returns the range of raster positions that a kernel touches, for the
@@ -375,6 +409,7 @@ func invert(t geozarr.Affine) ([6]float64, error) {
 
 // block holds the raster cells a Fill needs.
 type block struct {
+	f          *mapping
 	row, col   int
 	rows, cols int
 	period     int // set when the block holds every column of the raster
@@ -405,7 +440,7 @@ func readBlock(ctx context.Context, r *Raster, f *mapping, umin, umax, vmin, vma
 	if limit == 0 {
 		limit = MaxReadCells
 	}
-	b := &block{row: row0, col: col0, rows: row1 - row0, cols: col1 - col0, period: period}
+	b := &block{f: f, row: row0, col: col0, rows: row1 - row0, cols: col1 - col0, period: period}
 	if b.rows*b.cols > limit {
 		return nil, fmt.Errorf("%w: %d × %d", ErrTooLarge, b.rows, b.cols)
 	}
@@ -468,9 +503,20 @@ func (b *block) at(row, col int) float64 {
 	return b.data[r*b.cols+c]
 }
 
+// nearest returns the raster cell that holds a position.
+func (b *block) nearest(u, v float64) float64 {
+	if b.f.rest != 0 {
+		u = b.f.pastEdge(u)
+	}
+	return b.at(int(math.Floor(v+0.5)), int(math.Floor(u+0.5)))
+}
+
 // bilinear interpolates at a fractional position. A sample with less than half
 // its weight valid is no-data, so a raster's area reaches its outer edge.
 func (b *block) bilinear(u, v float64) (float64, bool) {
+	if b.f.rest != 0 {
+		u = b.f.pastEdge(u)
+	}
 	fu, fv := math.Floor(u), math.Floor(v)
 	c, r := int(fu), int(fv)
 	fx, fy := u-fu, v-fv
