@@ -96,7 +96,9 @@ icechunk-utm log       ./world
 
 A repository or source is a path, or an `s3://`, `r2://`, `gs://` or `http(s)://`
 URL, as icechunk-go's CLI takes them. `update` reads a variable of a Zarr store or an
-Icechunk repository. `read` writes a group per zone, with the grid's georeferencing
+Icechunk repository. It shifts the positions of a source in another frame, as
+[`Update`](#datum-shifts) does, but it has no geoids to shift heights with: they must be
+in the layer's vertical datum. `read` writes a group per zone, with the grid's georeferencing
 and `x` and `y` coordinates. `export` writes a box one zone holds as a COG, grown to
 whole kilometres so it can have overviews. `icechunk-utm <command> -h` lists a
 command's flags.
