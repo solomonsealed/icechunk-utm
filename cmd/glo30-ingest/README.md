@@ -78,6 +78,12 @@ The immutable `ingest/copernicus-glo30/<plan-sha>` tag identifies the native
 snapshot and `overview/copernicus-glo30/<plan-sha>` the completed pyramid.
 Read the tagged output using `DB.Reader` and `icechunk.AtTag`.
 
+A finished zone also survives a power cut or a system crash. Icechunk commits
+by replacing the file `repo`. Before the command replaces it, every chunk,
+manifest and snapshot that it names is on the disk, with the directories that
+hold them. So a later run finds a zone whole or ingests it again. If the disk
+refuses a file, the run stops before the next commit.
+
 A second executor is refused while `.glo30-active` exists. Normal completion
 and handled signals release it. After an abrupt process kill, check that the
 executor has stopped before removing that empty lock directory with `rmdir`
@@ -327,6 +333,15 @@ an incomplete repository during first initialization, retain it for
 inspection and use a fresh approved output directory if it cannot be
 opened. Never run another writer concurrently or modify the repository
 during the job.
+
+exFAT has no journal, so a power cut or a pulled cable can damage the file
+system itself. Unmount the drive and run `fsck.exfat` on it before you resume.
+Without that, Linux may make the drive read-only, and the run stops with
+`input/output error` or `read-only file system`. The finished zones are safe,
+and the run goes on once the drive is repaired. If the power went while a
+commit replaced `repo`, that file can be missing, or there can be two. The next
+run then takes the copy that Icechunk made in `overwritten/` just before, and
+repeats only that commit.
 
 The automated test generates two full original-shape neighboring COGs at
 80° S with different longitude post spacings. It exercises a complete
