@@ -189,32 +189,7 @@ func TestLocalRouterVerification(t *testing.T) {
 		t.Fatalf("failed hash poisoned the retry: %v, %+v", err, badRouter.Stats())
 	}
 
-	// Replacement with identical content and timestamp is still a new
-	// file identity; keep the running ingest pinned to its original file.
-	verified, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path, path+".old"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, one, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, verified.ModTime(), verified.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	before = badRouter.Stats()
-	if err := badRouter.WithWindow(t.Context(), firstWindow, visit); err == nil || !strings.Contains(err.Error(), "path check, file identity") {
-		t.Fatalf("missing path replacement diagnosis: %v", err)
-	}
-	store.files = badRouter.files
-	if _, ok, err := store.Get(t.Context(), first.Key, zarr.ByteRange{Offset: 0, Length: 8}); ok || err == nil ||
-		!strings.Contains(err.Error(), "range open, file identity") || badRouter.Stats() != before {
-		t.Fatalf("expected identity refusal before any further I/O, got %v, %+v", err, badRouter.Stats())
-	}
-
-	// A new attempt hashes the replacement. Even a metadata-only lease
+	// A new attempt hashes the file again. Even a metadata-only lease
 	// checks for changes on its way out.
 	fresh := open(opts)
 	if err := fresh.WithWindow(t.Context(), firstWindow, func([]TileRaster) error {
@@ -251,5 +226,107 @@ func TestLocalRouterVerification(t *testing.T) {
 		if err := fresh.CheckFiles(t.Context()); err == nil {
 			t.Fatal("accepted escaping source path")
 		}
+	}
+}
+
+// exFAT and FAT store no inode numbers, so Linux can give a tile that nobody
+// touched another one. Renaming a copy over the tile does the same. Its bytes
+// decide whether the ingest goes on.
+func TestLocalRouterRenumberedTile(t *testing.T) {
+	body, rec := realFixture(t, testRecord(-86, 0))
+	size := uint64(len(body))
+	data := map[string][]byte{rec.Key: body}
+	c := testCatalog(t, rec)
+	d := downloadsFor(t, c, data)
+	root := writeDownloads(t, data)
+	path := filepath.Join(root, filepath.FromSlash(rec.Key))
+	verified, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace := func(data []byte) {
+		t.Helper()
+		if err := errors.Join(os.WriteFile(path+".new", data, 0600),
+			os.Chtimes(path+".new", verified.ModTime(), verified.ModTime()),
+			os.Rename(path+".new", path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As in a full plan, the verification budget covers the tile just once.
+	open := func(rangeBytes uint64) *LocalRouter {
+		t.Helper()
+		r, err := NewLocalRouter(t.Context(), c, d, root, &LocalOptions{MaxWindows: 8, MaxVerifyBytes: size, MaxRangeBytes: rangeBytes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+	window := windowAt(t, space.UPSSouth, 0.5, -85.5, 4)
+	lease := func(r *LocalRouter) error {
+		return r.WithWindow(t.Context(), window, func([]TileRaster) error { return nil })
+	}
+	read := func(r *LocalRouter) error {
+		store := &localTileStore{files: r.files, tile: Tile{Key: rec.Key, Size: int64(size)}}
+		_, _, err := store.Get(t.Context(), rec.Key, zarr.ByteRange{Offset: 0, Length: 8})
+		return err
+	}
+	r := open(0)
+	if err := lease(r); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simultaneous leases share one hash. It counts as one range read, and
+	// the new identity is kept.
+	want := r.Stats()
+	replace(body)
+	want.RangeReads++
+	want.RangeBytes += size
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range cap(errs) {
+		wg.Go(func() { errs <- lease(r) })
+	}
+	wg.Wait()
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatalf("lease of a renumbered tile: %v", err)
+		}
+	}
+	if err := lease(r); err != nil || r.Stats() != want {
+		t.Fatalf("leases of a renumbered tile: %+v, want %+v (%v)", r.Stats(), want, err)
+	}
+	replace(body)
+	want.RangeReads += 2
+	want.RangeBytes += size + 8
+	if err := read(r); err != nil || r.Stats() != want {
+		t.Fatalf("range of a renumbered tile: %+v, want %+v (%v)", r.Stats(), want, err)
+	}
+
+	// Other bytes of the same size and time are refused by both checks, and
+	// don't stay refused once the tile is back.
+	bad := bytes.Clone(body)
+	bad[len(bad)-1] ^= 1
+	replace(bad)
+	if err := lease(r); err == nil || !strings.Contains(err.Error(), "changed during this ingest (path check, file identity, SHA-256)") {
+		t.Fatalf("lease of a replaced tile: %v", err)
+	}
+	if err := read(r); err == nil || !strings.Contains(err.Error(), "changed during this ingest (range open, file identity, SHA-256)") {
+		t.Fatalf("range of a replaced tile: %v", err)
+	}
+	replace(body)
+	if err := errors.Join(lease(r), read(r)); err != nil {
+		t.Fatalf("restored tile: %v", err)
+	}
+
+	// The second hash is reserved like any other read.
+	limited := open(size)
+	if err := lease(limited); err != nil {
+		t.Fatal(err)
+	}
+	want = limited.Stats()
+	replace(body)
+	if err := lease(limited); err == nil || !strings.Contains(err.Error(), "range read budget") || limited.Stats() != want {
+		t.Fatalf("second hash overspent the range budget: %+v, want %+v (%v)", limited.Stats(), want, err)
 	}
 }

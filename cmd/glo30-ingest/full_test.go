@@ -95,6 +95,7 @@ func makeFullFixture(t *testing.T) (string, string, string, string, string, stri
 type interruptAtCommit struct {
 	cancel context.CancelFunc
 	stage  string
+	before func() // called at each commit of an earlier stage, if set
 	events []progressEvent
 }
 
@@ -104,6 +105,8 @@ func (w *interruptAtCommit) Write(data []byte) (int, error) {
 		w.events = append(w.events, e)
 		if e.Stage == w.stage && e.Event == "committed" {
 			w.cancel()
+		} else if e.Event == "committed" && w.before != nil {
+			w.before()
 		}
 	}
 	return len(data), nil
@@ -214,10 +217,22 @@ func TestFullLocalCatalogResume(t *testing.T) {
 	if err := os.WriteFile(asset, body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Resume native, interrupt after one overview checkpoint.
+	// Resume native, interrupt after one overview checkpoint. After each native
+	// zone, a renamed copy gives the tile another inode number, as exFAT can do
+	// to a tile that nobody touched.
+	stat, err := os.Stat(asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renumber := func() {
+		if err := errors.Join(os.WriteFile(asset+".new", body, 0600), os.Chtimes(asset+".new", stat.ModTime(), stat.ModTime()),
+			os.Rename(asset+".new", asset)); err != nil {
+			t.Error(err)
+		}
+	}
 	cut2, cancel2 := context.WithCancel(ctx)
 	defer cancel2()
-	bar2 := &interruptAtCommit{stage: "overview_rebuild", cancel: cancel2}
+	bar2 := &interruptAtCommit{stage: "overview_rebuild", cancel: cancel2, before: renumber}
 	result.Reset()
 	if err := run(cut2, args, &result, bar2); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupt overview: %v (%s)", err, result.String())

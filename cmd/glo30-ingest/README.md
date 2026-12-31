@@ -267,13 +267,14 @@ Execution checks both manifests, canonical paths, all downloaded paths
 and sizes, and the sparse plan before creating or opening the dedicated
 output. The local router streams and verifies a tile's full SHA-256 on
 first use in each attempt, checks its file identity during range reads,
-and bounds its open files, window leases and metadata cache. Keep the
-tiles read-only and in place. The source is entirely local. The per-attempt
-local verification and range budgets include reserved reads, even failed
-ones. The persisted repository caps include all existing files and
-retained objects from previous attempts. Leave extra physical space for
-filesystem allocation and directories, particularly on drives with large
-allocation units.
+hashes it again if nothing but that identity has changed, and bounds its
+open files, window leases and metadata cache. Keep the tiles read-only and
+in place. The source is entirely local. The per-attempt local verification
+and range budgets include reserved reads, even failed ones. Hashing a tile
+again counts as one range read. The persisted repository caps include all
+existing files and retained objects from previous attempts. Leave extra
+physical space for filesystem allocation and directories, particularly on
+drives with large allocation units.
 
 Native work commits one zone at a time. A checkpoint for each overview
 zone pins the native tag and the layer's initial snapshot; once every
@@ -291,9 +292,16 @@ by unfinished native zones are rejected when those tiles are first used.
 If a downloaded tile changes, save the error and the last committed zone
 record. A **path check** compares the current directory entry with the
 verified file. A **range open** checks the descriptor before reading bytes.
-The error names the differences in file identity, size or modification
-time. Older runners may report only that the file changed. Even an
-identical copy can have a different file identity.
+The error names the differences in file identity, SHA-256, size or
+modification time. Older runners may report only that the file changed.
+
+A new file identity alone doesn't stop the ingest. exFAT and FAT store no
+inode numbers. Linux makes one up when it reads a file's entry, and another
+one when it reads the entry again after dropping it from memory. Some
+network drives and FUSE mounts do the same. The runner hashes such a tile
+again and goes on if its SHA-256 is still the manifest's. Older runners stop
+at it, although nothing touched it. The current runner resumes their
+repository with the same plan.
 
 Keep the ingest stopped while checking the mount and excluding concurrent
 writers. Compare the tile's size and SHA-256 with its row in the locked
@@ -301,8 +309,8 @@ writers. Compare the tile's size and SHA-256 with its row in the locked
 that check. If the source history is uncertain, investigate before using
 the completed zones. Once the original inputs are trusted and stable,
 resume with the same binary, plan and command. A new process hashes each
-tile it needs again. If the failure recurs, check the filesystem's file
-identity and timestamp behavior before another attempt.
+tile it needs again. If the failure recurs, check the filesystem's
+timestamp behavior before another attempt.
 
 Full runs write JSON progress records to stderr at every stage and zone
 transition and every 30 seconds. They include elapsed seconds, durable
