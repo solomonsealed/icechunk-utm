@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,38 @@ func TestRefuseGrid62(t *testing.T) {
 	}
 	if _, err := db.Reader(ctx, icechunk.AtSnapshot(own.SnapshotID())); err != nil {
 		t.Errorf("the version before: %v", err)
+	}
+}
+
+// Open reads the root group's attributes before it knows what it opened. Those
+// of this repository are a run of zeros, a few hundred bytes in storage, for
+// which icechunk-go v0.3.0 allocated 8.4 GB.
+func TestOpenCraftedRepository(t *testing.T) {
+	st := storage.NewMemory(nil)
+	repo, err := icechunk.Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := repo.WritableSession(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := `{"zarr_format":3,"node_type":"group","attributes":"E+99999999` + strings.Repeat("0", 64_000) + `"}`
+	if err := w.SetMetadata(ctx, "/", []byte(doc)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(ctx, "crafted", nil); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = Open(ctx, st, nil)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrNotGrid) {
+		t.Errorf("got %v, want ErrNotGrid", err)
+	}
+	if n := (after.TotalAlloc - before.TotalAlloc) >> 20; n > 16 {
+		t.Errorf("Open allocated %d MiB before it refused the repository", n)
 	}
 }
 
