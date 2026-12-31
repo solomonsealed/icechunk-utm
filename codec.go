@@ -1,7 +1,6 @@
 package utmdb
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -66,47 +65,70 @@ func checkDataType(dt zarr.DataType) error {
 	return fmt.Errorf("%w: data type %s", ErrInvalidLayer, dt.Name)
 }
 
-// decode returns element i of b, NaN if it is the fill value.
-func (c *codec) decode(b []byte, i int) float64 {
-	e := b[i*c.size : i*c.size+c.size]
-	if bytes.Equal(e, c.fill) {
-		return math.NaN()
-	}
-	var v float64
-	switch c.kind {
-	case zarr.KindInt:
-		switch c.size {
-		case 1:
-			v = float64(int8(e[0]))
-		case 2:
-			v = float64(int16(binary.LittleEndian.Uint16(e)))
-		case 4:
-			v = float64(int32(binary.LittleEndian.Uint32(e)))
-		default:
-			v = float64(int64(binary.LittleEndian.Uint64(e)))
+// decode sets dst to the first len(dst) elements of b, NaN for those that are
+// the fill value.
+func (c *codec) decode(dst []float64, b []byte) {
+	le, kind, nan := binary.LittleEndian, c.kind, math.NaN()
+	b = b[:len(dst)*c.size]
+	switch c.size {
+	case 1:
+		fill := c.fill[0]
+		for i := range dst {
+			switch v := b[i]; {
+			case v == fill:
+				dst[i] = nan
+			case kind == zarr.KindInt:
+				dst[i] = float64(int8(v))
+			default:
+				dst[i] = float64(v)
+			}
 		}
-	case zarr.KindUint:
-		switch c.size {
-		case 1:
-			v = float64(e[0])
-		case 2:
-			v = float64(binary.LittleEndian.Uint16(e))
-		case 4:
-			v = float64(binary.LittleEndian.Uint32(e))
-		default:
-			v = float64(binary.LittleEndian.Uint64(e))
+	case 2:
+		fill := le.Uint16(c.fill)
+		for i := range dst {
+			switch v := le.Uint16(b[2*i:]); {
+			case v == fill:
+				dst[i] = nan
+			case kind == zarr.KindInt:
+				dst[i] = float64(int16(v))
+			default:
+				dst[i] = float64(v)
+			}
+		}
+	case 4:
+		fill := le.Uint32(c.fill)
+		for i := range dst {
+			switch v := le.Uint32(b[4*i:]); {
+			case v == fill:
+				dst[i] = nan
+			case kind == zarr.KindFloat:
+				dst[i] = float64(math.Float32frombits(v))
+			case kind == zarr.KindInt:
+				dst[i] = float64(int32(v))
+			default:
+				dst[i] = float64(v)
+			}
 		}
 	default:
-		if c.size == 4 {
-			v = float64(math.Float32frombits(binary.LittleEndian.Uint32(e)))
-		} else {
-			v = math.Float64frombits(binary.LittleEndian.Uint64(e))
+		fill := le.Uint64(c.fill)
+		for i := range dst {
+			switch v := le.Uint64(b[8*i:]); {
+			case v == fill:
+				dst[i] = nan
+			case kind == zarr.KindFloat:
+				dst[i] = math.Float64frombits(v)
+			case kind == zarr.KindInt:
+				dst[i] = float64(int64(v))
+			default:
+				dst[i] = float64(v)
+			}
 		}
 	}
-	if c.scale == 1 && c.offset == 0 {
-		return v
+	if c.scale != 1 || c.offset != 0 {
+		for i, v := range dst {
+			dst[i] = v*c.scale + c.offset
+		}
 	}
-	return v*c.scale + c.offset
 }
 
 // encode stores v as element i of b. NaN stores the fill value.

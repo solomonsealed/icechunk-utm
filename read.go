@@ -108,9 +108,7 @@ type Piece struct {
 // Float64s returns the piece's physical values, row-major, NaN for no data.
 func (p *Piece) Float64s() []float64 {
 	out := make([]float64, p.Window.Len())
-	for i := range out {
-		out[i] = p.c.decode(p.Values.Data, i)
-	}
+	p.c.decode(out, p.Values.Data)
 	return out
 }
 
