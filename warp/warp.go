@@ -77,18 +77,11 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 	}
 	m := space.NewMesh(g.Rows, g.Cols, f.step, 5e-4*lo, f.at)
 
-	umin, umax, vmin, vmax, ok := m.Range(g.Rows, g.Cols, 16)
+	umin, umax, vmin, vmax, ok := f.reach(m, mask, hi)
 	if !ok {
 		return nil
 	}
-	// The block must reach every cell a kernel touches. In an exact mesh Range
-	// only saw every 16th cell, and the mapping can bend between them.
-	pad := 2 + hi
-	exact := m.Exact()
-	if exact {
-		pad += 16 * hi
-	}
-	b, err := readBlock(ctx, r, f, umin-pad, umax+pad, vmin-pad, vmax+pad)
+	b, err := readBlock(ctx, r, f, umin, umax, vmin, vmax)
 	if err != nil {
 		return err
 	}
@@ -96,6 +89,7 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 		return nil
 	}
 
+	exact := m.Exact()
 	nx, ny := d.subsamples()
 	var modes []float64
 	for row := range g.Rows {
@@ -256,7 +250,59 @@ func (f *mapping) pos(col, row float64) (u, v float64, ok bool) {
 		return 0, 0, false
 	}
 	c, r := f.inv[0]*sx+f.inv[1]*sy+f.inv[2], f.inv[3]*sx+f.inv[4]*sy+f.inv[5]
-	return c - 0.5, r - 0.5, true
+	// A pole is infinitely far from a raster on the other one's stereographic
+	// projection. A position that far off is no position: it doesn't fit an int.
+	const far = 1 << 53
+	return c - 0.5, r - 0.5, math.Abs(c) < far && math.Abs(r) < far
+}
+
+// reach returns the range of raster positions that a kernel touches, for the
+// cells of the mask or for all of them. hi is the largest scale that was probed.
+func (f *mapping) reach(m *space.Mesh, mask []bool, hi float64) (umin, umax, vmin, vmax float64, ok bool) {
+	// At a pole the samples of a cell take every longitude, so what holds below
+	// for a mask doesn't hold for a raster in longitude and latitude.
+	if f.lonlat || !slices.Contains(mask, false) {
+		umin, umax, vmin, vmax, ok = m.Range(f.g.Rows, f.g.Cols, 16)
+		pad := 2 + hi
+		if m.Exact() {
+			// Range only saw every 16th cell, and the mapping can bend between them.
+			pad += 16 * hi
+		}
+		return umin - pad, umax + pad, vmin - pad, vmax + pad, ok
+	}
+	// The cells that the mask leaves out can lie anywhere: in a mosaic they
+	// belong to other zones. So look at each of its own cells instead.
+	in := func(row, col int) bool {
+		return row >= 0 && col >= 0 && row < f.g.Rows && col < f.g.Cols && mask[row*f.g.Cols+col]
+	}
+	if m.Exact() {
+		hi = 0 // of these cells, not of the probed ones
+	}
+	umin, vmin = math.Inf(1), math.Inf(1)
+	umax, vmax = math.Inf(-1), math.Inf(-1)
+	for row := range f.g.Rows {
+		for col := range f.g.Cols {
+			if !in(row, col) {
+				continue
+			}
+			u, v, good := m.At(row, col)
+			if !good {
+				continue
+			}
+			umin, umax = min(umin, u), max(umax, u)
+			vmin, vmax = min(vmin, v), max(vmax, v)
+			ok = true
+			// The samples of a cell inside the mask lie between its neighbours'
+			// centres. Those of a cell at the mask's edge can lie outside.
+			if m.Exact() && !(in(row-1, col) && in(row+1, col) && in(row, col-1) && in(row, col+1)) {
+				if d, good := f.derivsAt(float64(col)+0.5, float64(row)+0.5); good {
+					hi = max(hi, d.scale())
+				}
+			}
+		}
+	}
+	pad := 2 + hi
+	return umin - pad, umax + pad, vmin - pad, vmax + pad, ok
 }
 
 // derivs are the raster's change in position per grid cell.

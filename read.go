@@ -276,44 +276,42 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 	if opts.Kernel != nil {
 		kernel = *opts.Kernel
 	}
-	box, err := target.Bounds()
-	if err != nil {
-		return nil, err
+	if _, err := target.Bounds(); err != nil {
+		return nil, err // the target isn't on the ground
 	}
 	out := make([]float64, target.Rows*target.Cols)
+	// The zones come from the cells: the bounds of a map of the world can leave
+	// out a cap that lies inside the map.
+	zones := make([]space.Zone, len(out)) // 0 for a cell that isn't on the ground
+	var used [space.UPSSouth + 1]bool
+	lonlat := target.LonLat()
 	for i := range out {
 		out[i] = math.NaN()
+		if lon, lat, ok := lonlat.At(i/target.Cols, i%target.Cols); ok {
+			zones[i] = space.ZoneOf(lon, lat)
+			used[zones[i]] = true
+		}
 	}
-	lonlat := target.LonLat()
 	mask := make([]bool, len(out))
 	dst := make([]float64, len(out))
 	valid := make([]bool, len(out))
-	for _, w := range space.Primary(box, level) {
-		if !l.hasZone(w.Zone) {
+	for _, z := range l.zones {
+		if !used[z] {
 			continue
 		}
-		some := false
-		for row := range target.Rows {
-			for col := range target.Cols {
-				lon, lat, ok := lonlat.At(row, col)
-				m := ok && space.ZoneOf(lon, lat) == w.Zone
-				mask[row*target.Cols+col] = m
-				some = some || m
-			}
+		for i := range mask {
+			mask[i] = zones[i] == z
 		}
-		if !some {
-			continue
-		}
-		a, c, err := r.open(ctx, l, w.Zone, level, v.Name)
+		a, c, err := r.open(ctx, l, z, level, v.Name)
 		if err != nil {
 			return nil, err
 		}
-		layout := w.Layout()
+		layout := space.Layout{Zone: z, Level: level}
 		rows, cols := layout.Shape()
 		raster := &warp.Raster{
-			Grid: space.Grid{CRS: w.Zone.CRS(), Transform: layout.Transform(), Rows: int(rows), Cols: int(cols)},
+			Grid: space.Grid{CRS: z.CRS(), Transform: layout.Transform(), Rows: int(rows), Cols: int(cols)},
 			Read: func(ctx context.Context, row, col, nrows, ncols int) ([]float64, error) {
-				rw := space.Window{Zone: w.Zone, Level: level, Row: uint64(row), Col: uint64(col), Rows: uint64(nrows), Cols: uint64(ncols)}
+				rw := space.Window{Zone: z, Level: level, Row: uint64(row), Col: uint64(col), Rows: uint64(nrows), Cols: uint64(ncols)}
 				nd, err := readRegion(ctx, a, opts.At, rw)
 				if err != nil {
 					return nil, err
