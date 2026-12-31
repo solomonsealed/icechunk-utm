@@ -127,8 +127,8 @@ func jobLog(env cfworker.Env) job.Log {
 	return job.Log{Storage: cfworker.NewR2(bucket(env), "jobs/")}
 }
 
-// submit checks a job, records it and queues it. A job id already queued,
-// running or done is refused; one that failed or died can be sent again.
+// submit checks a job, records it and queues it. A job id that is running or
+// done is refused, and so is one that is queued as another job.
 func submit(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error) {
 	body, err := r.Body(ctx)
 	if err != nil {
@@ -141,19 +141,19 @@ func submit(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error
 	if err := j.Validate(); err != nil {
 		return nil, httpError{400, err.Error()}
 	}
-	log := jobLog(r.Env)
-	if rec, err := log.Get(ctx, j.ID); err != nil {
+	rec, sent, err := jobLog(r.Env).Submit(ctx, &j, time.Now().UTC(), func() error {
+		msg, _ := json.Marshal(j)
+		_, err := cfworker.Await(ctx, r.Env.Binding("JOBS").Call("send", js.Global().Get("JSON").Call("parse", string(msg))))
+		if err != nil {
+			err = fmt.Errorf("queueing %s: %w", j.ID, err)
+		}
+		return err
+	})
+	switch {
+	case err != nil:
 		return nil, err
-	} else if rec != nil && rec.Status != job.Failed && rec.Status != job.Dead {
+	case !sent:
 		return reply(409, rec), nil
-	}
-	rec := &job.Record{Job: &j, Status: job.Queued, Queued: time.Now().UTC()}
-	if err := log.Put(ctx, rec); err != nil {
-		return nil, err
-	}
-	msg, _ := json.Marshal(j)
-	if _, err := cfworker.Await(ctx, r.Env.Binding("JOBS").Call("send", js.Global().Get("JSON").Call("parse", string(msg)))); err != nil {
-		return nil, fmt.Errorf("queueing %s: %w", j.ID, err)
 	}
 	return reply(202, rec), nil
 }
@@ -259,8 +259,11 @@ func run(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error) {
 		return nil, err
 	}
 	del := &job.Delivery{Log: jobLog(r.Env), Job: &d.Job, Attempt: d.Attempts}
-	if err := del.Start(ctx, time.Now().UTC()); err != nil {
+	if run, err := del.Start(ctx, time.Now().UTC()); err != nil {
 		return nil, err
+	} else if !run {
+		fmt.Printf("job %s, attempt %d: done by an earlier delivery\n", d.Job.ID, d.Attempts)
+		return reply(200, map[string]string{"status": job.Done}), nil
 	}
 	start := time.Now()
 	out, runErr := rn.Run(ctx, &d.Job)
