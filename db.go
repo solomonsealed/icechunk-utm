@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/storage"
@@ -79,9 +80,23 @@ func DefaultSplitting() []icechunk.SplitRule {
 
 // Create makes a new grid: the root's description of it, and a group per zone.
 // The repository stores DefaultSplitting as its manifest splitting.
+//
+// It creates the repository and then commits the grid. A repository that an
+// interrupted Create left without its grid is completed. If st holds any other
+// one, the error is icechunk.ErrAlreadyExists.
 func Create(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*DB, error) {
-	repo, err := icechunk.CreateWithConfig(ctx, st, opts, &icechunk.RepositoryConfig{ManifestSplitting: DefaultSplitting()})
-	if err != nil {
+	repo, err := createRepository(ctx, st, opts)
+	if errors.Is(err, icechunk.ErrAlreadyExists) {
+		exists := err
+		if repo, err = icechunk.Open(ctx, st, opts); err != nil {
+			return nil, err
+		}
+		if empty, err := unfinished(ctx, repo); err != nil {
+			return nil, err
+		} else if !empty {
+			return nil, exists
+		}
+	} else if err != nil {
 		return nil, err
 	}
 	s, err := repo.WritableSession(ctx, "main")
@@ -117,7 +132,34 @@ func Create(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*D
 	return &DB{repo: repo, Branch: "main"}, nil
 }
 
-// Open opens an existing grid.
+// createRepository makes the repository of a grid, which Create then commits.
+func createRepository(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*icechunk.Repository, error) {
+	return icechunk.CreateWithConfig(ctx, st, opts, &icechunk.RepositoryConfig{ManifestSplitting: DefaultSplitting()})
+}
+
+// unfinished reports whether repo is as createRepository makes it: it has the
+// same configuration, and nothing has been done to it since.
+func unfinished(ctx context.Context, repo *icechunk.Repository) (bool, error) {
+	if repo.SpecVersion() < 2 {
+		return false, nil
+	}
+	info, err := repo.RepoInfo(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(info.Updates) != 1 || info.Updates[0].Kind != "RepoInitialized" {
+		return false, nil
+	}
+	fresh, err := createRepository(ctx, storage.NewMemory(nil), nil)
+	if err != nil {
+		return false, err
+	}
+	config, err := fresh.Config(ctx)
+	return err == nil && reflect.DeepEqual(info.Config, config), err
+}
+
+// Open opens an existing grid. If there is none yet, the error is
+// icechunk.ErrRepositoryNotFound, also if a Create was interrupted: call Create.
 func Open(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*DB, error) {
 	repo, err := icechunk.Open(ctx, st, opts)
 	if err != nil {
@@ -127,8 +169,13 @@ func Open(ctx context.Context, st storage.Storage, opts *icechunk.Options) (*DB,
 	if err != nil {
 		return nil, err
 	}
-	if err := checkGrid(s); err != nil {
-		return nil, err
+	if notGrid := checkGrid(s); notGrid != nil {
+		if empty, err := unfinished(ctx, repo); err != nil {
+			return nil, err
+		} else if empty {
+			return nil, fmt.Errorf("%w: utmdb.Create was interrupted, and has to be called again", icechunk.ErrRepositoryNotFound)
+		}
+		return nil, notGrid
 	}
 	return &DB{repo: repo, Branch: "main"}, nil
 }

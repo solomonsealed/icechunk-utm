@@ -118,6 +118,39 @@ func TestLayerJob(t *testing.T) {
 	}
 }
 
+// dying is memory storage that takes so many writes and then fails, as for a
+// service that ends there.
+type dying struct {
+	*storage.Memory
+	writes int
+}
+
+func (d *dying) Put(ctx context.Context, key string, data []byte, opts *storage.PutOptions) (string, error) {
+	if d.writes == 0 {
+		return "", errors.New("the service ended")
+	}
+	d.writes--
+	return d.Memory.Put(ctx, key, data, opts)
+}
+
+// Wherever a layer job is interrupted, it does its work when the queue delivers
+// it again, also if it was creating the grid.
+func TestLayerJobInterrupted(t *testing.T) {
+	for writes := 0; ; writes++ {
+		st := storage.NewMemory(nil)
+		_, err := newRunner(&dying{st, writes}).Run(ctx, parse(t, layerJob))
+		if err == nil {
+			break
+		}
+		if Permanent(err) {
+			t.Errorf("interrupted after %d writes: %v is permanent", writes, err)
+		}
+		if _, err := newRunner(st).Run(ctx, parse(t, layerJob)); err != nil {
+			t.Errorf("delivered again after %d writes: %v", writes, err)
+		}
+	}
+}
+
 // An update across a zone edge is one commit in both zones, recording the
 // job and its source, and lands the plane's values.
 func TestUpdateJob(t *testing.T) {

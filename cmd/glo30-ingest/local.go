@@ -715,9 +715,10 @@ func executePlan(ctx context.Context, path string, p *ingestPlan, lock []byte, s
 	}()
 	db, err := utmdb.Open(ctx, st, nil)
 	if errors.Is(err, icechunk.ErrRepositoryNotFound) {
-		// An empty owned directory is safe to initialize. A partial or foreign
+		// An empty owned directory is safe to initialize, and so is one whose
+		// repository Create was interrupted in making. A partial or foreign
 		// repository is left intact for inspection instead of recreated.
-		if !st.onlyBookkeeping() {
+		if _, unfinished := st.sizes["repo"]; !unfinished && !st.onlyBookkeeping() {
 			return result, fmt.Errorf("owned directory contains an incomplete or unrecognized repository")
 		}
 		db, err = utmdb.Create(ctx, st, nil)
