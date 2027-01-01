@@ -33,6 +33,7 @@ import (
 	"github.com/solomonsealed/icechunk-go/cfworker"
 	"github.com/solomonsealed/icechunk-go/storage"
 
+	utmdb "github.com/solomonsealed/icechunk-utm"
 	"github.com/solomonsealed/icechunk-utm/worker/job"
 )
 
@@ -134,14 +135,11 @@ func submit(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error
 	if err != nil {
 		return nil, err
 	}
-	var j job.Job
-	if err := json.Unmarshal(body, &j); err != nil {
-		return nil, httpError{400, "job: " + err.Error()}
-	}
-	if err := j.Validate(); err != nil {
+	j, err := job.Parse(body)
+	if err != nil {
 		return nil, httpError{400, err.Error()}
 	}
-	rec, sent, err := jobLog(r.Env).Submit(ctx, &j, time.Now().UTC(), func() error {
+	rec, sent, err := jobLog(r.Env).Submit(ctx, j, time.Now().UTC(), func() error {
 		msg, _ := json.Marshal(j)
 		_, err := cfworker.Await(ctx, r.Env.Binding("JOBS").Call("send", js.Global().Get("JSON").Call("parse", string(msg))))
 		if err != nil {
@@ -172,7 +170,12 @@ func cell(ctx context.Context, r *cfworker.Request) (*cfworker.Response, error) 
 		return nil, err
 	}
 	v, snap, err := rn.Cell(ctx, q.Get("layer"), lon, lat)
-	if err != nil {
+	switch {
+	case errors.Is(err, utmdb.ErrNoLayer):
+		return nil, httpError{404, err.Error()}
+	case errors.Is(err, job.ErrInvalid):
+		return nil, httpError{400, err.Error()}
+	case err != nil:
 		return nil, err
 	}
 	resp := map[string]any{"snapshot": snap}

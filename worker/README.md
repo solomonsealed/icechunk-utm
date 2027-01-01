@@ -27,9 +27,9 @@ Every route needs `Authorization: Bearer $JOBS_TOKEN`.
 
 | Route | Answer |
 | --- | --- |
-| `POST /jobs` | Checks a job, records it as queued and queues it: 202. 400 if it can't run as written, 409 if that id is running or done, or queued as another job. One that failed or died can be sent again, and so can the same job while it is queued |
+| `POST /jobs` | Checks a job, records it as queued and queues it: 202. 400 if it can't run as written, also for a field that the service doesn't know, such as a misspelt one, 409 if that id is running or done, or queued as another job. One that failed or died can be sent again, and so can the same job while it is queued |
 | `GET /jobs/<id>` | The job's record: status, attempts, outcome or error, times |
-| `GET /cell?layer=…&lon=…&lat=…` | One cell's value at the tip, for checking what jobs did |
+| `GET /cell?layer=…&lon=…&lat=…` | One cell's value at the tip, for checking what jobs did. 404 if there is no such layer, 400 if the layer has no cell there |
 | `POST /diag/rate?n=10[&tries=1][&concurrent=1]` | Writes one key of the bucket n times, in a row or at once, and reports each write's time and error: how R2 limits writes to one key, and whether the retries get past it |
 
 A job, in full (`job/job.go` documents each field):
