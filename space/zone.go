@@ -155,7 +155,11 @@ func (z Zone) LonOffset(lon float64) float64 { return WrapLon(lon - z.CentralMer
 
 // WrapLon wraps a longitude to (-180, 180].
 func WrapLon(lon float64) float64 {
-	w := remEuclid(lon+180, 360) - 180
+	w := lon + 180
+	if w < 0 || w >= 360 { // the remainder is slow, and most longitudes are in range
+		w = remEuclid(w, 360)
+	}
+	w -= 180
 	if w == -180 {
 		return 180
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -371,5 +372,115 @@ func TestRasterMosaicAlignedCompatibilityAndOverlap(t *testing.T) {
 	conflict := makeRasterMosaic(t, openMosaicFixture(t, dir, []string{"west.tif", "east-conflict.tif"}))
 	if err := conflict.Fill(t.Context(), w, b, bm); err == nil || !strings.Contains(err.Error(), "conflicting overlapping COG posts") {
 		t.Fatalf("conflict accepted: %v", err)
+	}
+}
+
+// Positions that are interpolated within a square of cells agree with the exact
+// inverse to 0.6 mm, and do not depend on the window. Next to a pole all are
+// exact, and in the middle of a zone nearly none has to be.
+func TestMosaicPositions(t *testing.T) {
+	m := &RasterMosaic{dy: 1.0 / 3600}
+	rng := rand.New(rand.NewPCG(124, 0))
+	for _, c := range []struct {
+		name     string
+		zone     space.Zone
+		lon, lat float64
+		smooth   float64 // the least share of squares
+	}{
+		{"middle latitudes", 32, 9.5, 47.3, 1},
+		{"equator", 32, 7, 0, 1},
+		{"north", 34, 23.9, 70, 1},
+		{"edge of a zone", 32, 12.05, 60, 1},
+		{"antimeridian", 1, 179.98, 52, 1},
+		{"far north", 33, 14, 83.5, 0.9},
+		{"polar cap", space.UPSSouth, 30, -85, 0.9},
+		{"pole", space.UPSSouth, 0, -89.95, 0},
+	} {
+		x, y, err := c.zone.CRS().Forward(c.lon, c.lat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, col, ok := (space.Layout{Zone: c.zone, Level: space.M25}).CellOf(x, y)
+		if !ok {
+			t.Fatalf("%s: outside the grid", c.name)
+		}
+		w := space.Window{Zone: c.zone, Level: space.M25, Row: row - 200, Col: col - 200, Rows: 400, Cols: 400}
+		part := space.Window{Zone: c.zone, Level: space.M25, Row: w.Row + 37, Col: w.Col + 211, Rows: 90, Cols: 55}
+		whole, piece := newMosaicPositions(m, w), newMosaicPositions(m, part)
+		smooth, squares, worst := 0, 0, 0.0
+		for r := range w.Rows {
+			row := w.Row + r
+			whole.load(row)
+			if r == 0 || row%positionCells == 0 {
+				for _, q := range whole.squares {
+					squares++
+					if q.smooth {
+						smooth++
+					}
+				}
+			}
+			for range 20 {
+				col, fx, fy := w.Col+rng.Uint64N(w.Cols), rng.Float64(), rng.Float64()
+				got, want := whole.at(row, col, fx, fy), whole.exact(row, col, fx, fy)
+				if !got.ok || !want.ok {
+					t.Fatalf("%s: no position at %d, %d", c.name, row, col)
+				}
+				dlon := math.Abs(space.WrapLon(got.lon-want.lon)) * math.Cos(want.lat*math.Pi/180)
+				worst = max(worst, 111_320*dlon, 111_320*math.Abs(got.lat-want.lat))
+				if row >= part.Row && row < part.Row+part.Rows && col >= part.Col && col < part.Col+part.Cols {
+					piece.load(row)
+					if p := piece.at(row, col, fx, fy); p != got {
+						t.Fatalf("%s: %v in a part of the window, %v in the whole", c.name, p, got)
+					}
+				}
+			}
+		}
+		share := float64(smooth) / float64(squares)
+		if worst > 0.0006 || share < c.smooth || c.smooth == 0 && smooth != 0 {
+			t.Errorf("%s: off by %.2g m, %.2f of the squares interpolated", c.name, worst, share)
+		}
+	}
+}
+
+// A sample from the block of the last one has the same bits as one that finds
+// its four posts on its own: inside a tile, across tiles and latitude bands, and
+// next to posts without data.
+func TestMosaicNearBlock(t *testing.T) {
+	tiles, _ := loadBandReference(t)
+	m := makeRasterMosaic(t, tiles)
+	s := newSampler(t.Context(), m)
+	rng := rand.New(rand.NewPCG(124, 1))
+	near, valid := 0, 0
+	lon, lat := 24.0, 70.0
+	for i := range 40_000 {
+		if i%50 == 0 {
+			lon, lat = 24+(rng.Float64()-0.5)*0.02, 70+(rng.Float64()-0.5)*0.01
+		}
+		lon, lat = lon+(rng.Float64()-0.5)*1e-3, lat+(rng.Float64()-0.5)*5e-4
+		if rng.IntN(10) == 0 { // exactly on a row of posts
+			lat = m.north - math.Round((m.north-lat)/m.dy)*m.dy
+		}
+		if _, ok := s.near.sample(lon, (m.north-lat)/m.dy); ok {
+			near++
+		}
+		plain := *s
+		plain.near = mosaicNear{}
+		got, ok, err := s.bilinear(lon, lat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, wantOK, err := plain.bilinear(lon, lat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok != wantOK || math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("%v, %v: %v, %t from the last block, want %v, %t", lon, lat, got, ok, want, wantOK)
+		}
+		if ok {
+			valid++
+		}
+	}
+	if near < 10_000 || near > 39_000 || valid < 10_000 || valid == 40_000 {
+		t.Errorf("%d samples from the last block, %d valid", near, valid)
 	}
 }

@@ -598,3 +598,16 @@ func TestBounds(t *testing.T) {
 		t.Logf("window bounds %+v", b)
 	}
 }
+
+// WrapLon takes a shorter way for most longitudes, with the same result.
+func TestWrapLon(t *testing.T) {
+	for _, lon := range []float64{0, math.Copysign(0, -1), 1e-300, -1e-15, 12.34, 179.99999999999997, 180, 180.00000000000003, -180, -180.00000000000003, -179.99999999999997, 359.9, 360, 540, -540, 900.5, -1234.5, 1e9, math.NaN(), math.Inf(1)} {
+		want := remEuclid(lon+180, 360) - 180
+		if want == -180 {
+			want = 180
+		}
+		if got := WrapLon(lon); got != want && !(math.IsNaN(got) && math.IsNaN(want)) {
+			t.Errorf("%v wraps to %v, want %v", lon, got, want)
+		}
+	}
+}
