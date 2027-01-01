@@ -3,6 +3,7 @@ package glo30
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -75,6 +76,9 @@ type tileOpen struct {
 	done   chan struct{}
 	raster *source.Raster
 	err    error
+	// abandoned is whether the open failed because its caller gave up, which
+	// says nothing to the others that wait for it.
+	abandoned bool
 }
 
 // NewRouter builds the 25 m window index from locked catalog metadata. All
@@ -171,8 +175,9 @@ func (r *Router) Endpoint() string {
 // partial tile set; a failure to read a present locked object is an error.
 // The caller must use rasters within the callback only, so the live working
 // set is bounded by MaxWindows * MaxTilesPerWindow plus CacheTiles. Concurrent
-// callers wait for a window slot, with context cancellation. Failed opens are
-// never cached. The callback is invoked even when no tile is present.
+// callers wait for a window slot, with context cancellation. They share the
+// opening of a tile, and one that gives up doesn't fail the others. Failed
+// opens are never cached. The callback is invoked even when no tile is present.
 func (r *Router) WithWindow(ctx context.Context, w space.Window, visit func([]TileRaster) error) error {
 	if visit == nil {
 		return fmt.Errorf("glo30: a window visitor is required")
@@ -218,35 +223,51 @@ func (r *Router) checkLease(ctx context.Context, tiles []TileRaster) error {
 	return ctx.Err()
 }
 
+// get returns a tile's raster, from the cache or by opening the tile. Callers
+// that need a tile at once share the open and its failure. Only if the caller
+// that opens it gives up does another one open it again.
 func (r *Router) get(ctx context.Context, id int) (*source.Raster, error) {
+	for {
+		v, abandoned, err := r.tryGet(ctx, id)
+		if !abandoned {
+			return v, err
+		}
+	}
+}
+
+// tryGet is get, but reports an open that it waited for and that was abandoned.
+func (r *Router) tryGet(ctx context.Context, id int) (v *source.Raster, abandoned bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	r.mu.Lock()
 	if e := r.cache[id]; e != nil {
 		r.lru.MoveToFront(e)
 		v := e.Value.(cachedTile).raster
 		r.mu.Unlock()
-		return v, nil
+		return v, false, nil
 	}
 	if pending := r.opening[id]; pending != nil {
 		r.mu.Unlock()
 		select {
 		case <-pending.done:
-			return pending.raster, pending.err
+			return pending.raster, pending.abandoned, pending.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	pending := &tileOpen{done: make(chan struct{})}
 	r.opening[id] = pending
 	r.mu.Unlock()
 
-	v, err := r.open(ctx, r.catalog.tiles[id])
+	v, err = r.open(ctx, r.catalog.tiles[id])
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.opening, id)
 	pending.raster, pending.err = v, err
+	// The error alone doesn't tell: the timeout of an http.Client is a
+	// context.DeadlineExceeded too, and holds for the others as well.
+	pending.abandoned = err != nil && (ended(ctx) || errors.Is(err, context.Canceled))
 	if err == nil {
 		r.cache[id] = r.lru.PushFront(cachedTile{id: id, raster: v})
 		for r.lru.Len() > r.cacheMax {
@@ -256,7 +277,15 @@ func (r *Router) get(ctx context.Context, id int) (*source.Raster, error) {
 		}
 	}
 	close(pending.done)
-	return v, err
+	return v, false, err
+}
+
+// ended reports whether a context is over. Its deadline counts from the moment
+// it passes: a connection that has the same one can fail just before ctx.Err
+// changes.
+func ended(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() != nil || ok && !time.Now().Before(deadline)
 }
 
 func (r *Router) open(ctx context.Context, t Tile) (*source.Raster, error) {

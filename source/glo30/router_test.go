@@ -15,10 +15,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
 	"github.com/solomonsealed/geotiff-go/cog"
+	"github.com/solomonsealed/geozarr-go/cogsrc"
 	"github.com/solomonsealed/icechunk-utm/internal/glo30catalog"
 	"github.com/solomonsealed/icechunk-utm/source"
 	"github.com/solomonsealed/icechunk-utm/space"
@@ -297,5 +299,100 @@ func TestLazyRouter(t *testing.T) {
 	}
 	if populated == 0 || populated == len(value) {
 		t.Fatal("test window should contain both data and missing coverage")
+	}
+}
+
+// Callers that need the same tile share its opening, and its failure, also the
+// timeout of an HTTP client, which looks like the end of a context. Only if the
+// caller that opens the tile gives up does another one open it again.
+func TestAbandonedOpen(t *testing.T) {
+	data, record := realFixture(t, testRecord(-86, 0))
+	c := testCatalog(t, record)
+	store := zarr.NewMemoryStore()
+	if err := store.Set(t.Context(), record.Key, data); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := cogsrc.Open(t.Context(), store, record.Key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := copernicusFrame()
+	raster, err := source.NewRaster(t.Context(), ds, cogsrc.DataName, &source.RasterOptions{Frame: &frame})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout := fmt.Errorf("Get %q: %w (Client.Timeout exceeded while awaiting headers)", "https://example.com/tile.tif", context.DeadlineExceeded)
+	changed := errors.New("412 Precondition Failed")
+	for _, tc := range []struct {
+		name  string
+		first func(context.Context) (context.Context, context.CancelFunc) // the context of the first caller
+		err   error                                                       // of its open, after a second: nil for its context's
+		opens int
+	}{
+		{"canceled", func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(time.Second, cancel)
+			return ctx, cancel
+		}, nil, 2},
+		{"past its deadline", func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, time.Second)
+		}, nil, 2},
+		{"past its deadline, which the connection sees first", func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, time.Second)
+		}, timeout, 2},
+		{"client timeout", context.WithCancel, timeout, 1},
+		{"changed tile", context.WithCancel, changed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opens := 0 // one at a time
+				r, err := newRouter(t.Context(), c, 0, 0, 0, func(ctx context.Context, _ Tile) (*source.Raster, error) {
+					if opens++; opens > 1 {
+						time.Sleep(time.Second)
+						return raster, nil
+					}
+					if tc.err != nil {
+						time.Sleep(time.Second)
+						return nil, tc.err
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := tc.first(t.Context())
+				defer cancel()
+				firstErr := make(chan error, 1)
+				go func() {
+					_, err := r.get(ctx, 0)
+					firstErr <- err
+				}()
+				synctest.Wait() // it opens the tile
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(func() {
+						v, err := r.get(t.Context(), 0)
+						if tc.opens == 1 && !errors.Is(err, tc.err) || tc.opens == 2 && (v != raster || err != nil) {
+							t.Errorf("a caller that waited got %p, %v", v, err)
+						}
+					})
+				}
+				// One that gives up while it waits returns at once.
+				start := time.Now()
+				short, stop := context.WithTimeout(t.Context(), time.Millisecond)
+				defer stop()
+				if _, err := r.get(short, 0); err != short.Err() || time.Since(start) != time.Millisecond {
+					t.Errorf("a caller that gave up got %v after %s", err, time.Since(start))
+				}
+				if err := <-firstErr; err == nil {
+					t.Error("the first caller got the tile")
+				}
+				wg.Wait()
+				if opens != tc.opens {
+					t.Errorf("%d opens, want %d", opens, tc.opens)
+				}
+			})
+		})
 	}
 }

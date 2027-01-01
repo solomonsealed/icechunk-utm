@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,6 +227,46 @@ func TestLocalRouterVerification(t *testing.T) {
 		if err := fresh.CheckFiles(t.Context()); err == nil {
 			t.Fatal("accepted escaping source path")
 		}
+	}
+}
+
+// lateContext ends when done says so, which stands for a caller that gives up at
+// a certain point.
+type lateContext struct {
+	context.Context
+	done  func() bool
+	ended atomic.Bool
+}
+
+func (c *lateContext) Err() error {
+	if c.ended.Load() || c.done() {
+		c.ended.Store(true)
+		return context.Canceled
+	}
+	return nil
+}
+
+// A caller that gives up while it verifies a tile leaves the budget as it was.
+// In a full plan the budget covers each tile once, and the next caller has to
+// hash the tile from the start.
+func TestLocalRouterAbandonedVerification(t *testing.T) {
+	body, rec := realFixture(t, testRecord(-86, 0))
+	size := uint64(len(body))
+	data := map[string][]byte{rec.Key: body}
+	c := testCatalog(t, rec)
+	r, err := NewLocalRouter(t.Context(), c, downloadsFor(t, c, data), writeDownloads(t, data), &LocalOptions{MaxVerifyBytes: size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	window := windowAt(t, space.UPSSouth, 0.5, -85.5, 4)
+	visit := func([]TileRaster) error { return nil }
+	hashing := &lateContext{Context: t.Context(), done: func() bool { return r.Stats().VerifyBytes > 0 }}
+	if err := r.WithWindow(hashing, window, visit); !errors.Is(err, context.Canceled) || r.Stats() != (LocalStats{}) {
+		t.Fatalf("a caller that gave up: %v, %+v", err, r.Stats())
+	}
+	if err := r.WithWindow(t.Context(), window, visit); err != nil || r.Stats().VerifyBytes != size {
+		t.Fatalf("the next caller: %v, %+v", err, r.Stats())
 	}
 }
 

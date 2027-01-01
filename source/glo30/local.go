@@ -21,7 +21,9 @@ import (
 // defaults as Options. MaxOpenFiles additionally bounds all concurrently
 // open TIFF descriptors, including during streaming SHA-256 verification.
 // The cumulative budgets are optional (zero means unlimited) and reserve
-// bytes/reads before the actual file I/O, including failed attempts.
+// bytes/reads before the actual file I/O, including failed attempts. Only a
+// verification whose caller gives up doesn't count, as another caller may have
+// to begin it again.
 type LocalOptions struct {
 	MaxTilesPerWindow int // default 512
 	MaxWindows        int // default 2
@@ -34,7 +36,8 @@ type LocalOptions struct {
 
 // LocalStats reports this router's verification and range-read work.
 // VerifiedTiles and VerifiedBytes count successful, unique SHA-256 checks.
-// VerifyBytes counts reserved bytes for hashing, including failed attempts.
+// VerifyBytes counts reserved bytes for hashing, including failed attempts
+// that weren't canceled.
 // RangeReads and RangeBytes count reserved read operations and bytes. Each
 // ordinary out-of-range EOF response consumes no actual read budget. A
 // verified tile that is hashed again counts as one range read of the file.
@@ -350,6 +353,11 @@ func (s *localFiles) verify(ctx context.Context, t Tile) error {
 		s.mu.Unlock()
 		same, err := s.hash(ctx, t, f)
 		if err != nil {
+			if ctx.Err() != nil {
+				s.mu.Lock()
+				s.stats.VerifyBytes -= uint64(t.Size)
+				s.mu.Unlock()
+			}
 			return err
 		}
 		if !same {

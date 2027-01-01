@@ -115,8 +115,9 @@ client is needed. `MaxOpenFiles` bounds concurrently open TIFF descriptors
 for both hashes and range reads; the default is four. `MaxWindows`,
 `CacheTiles` and `MaxTilesPerWindow` retain their usual meanings. The optional
 `MaxVerifyBytes`, `MaxRangeReads` and `MaxRangeBytes` reserve the chosen
-cumulative budgets before reading. `Stats` reports unique successfully
-verified files, verified bytes and reserved verification/range work.
+cumulative budgets before reading. A canceled verification gives its bytes
+back, because another caller may have to begin it again. `Stats` reports unique
+successfully verified files, verified bytes and reserved verification/range work.
 
 Keep downloaded files read-only during ingest. Each sampling lease and each
 range descriptor check the verified file identity, size and modification
