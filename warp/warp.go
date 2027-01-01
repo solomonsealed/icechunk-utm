@@ -520,6 +520,25 @@ func (b *block) bilinear(u, v float64) (float64, bool) {
 	fu, fv := math.Floor(u), math.Floor(v)
 	c, r := int(fu), int(fv)
 	fx, fy := u-fu, v-fv
+	// The conversions keep the compiler from joining a product with the addition
+	// that it is used in, as it does on arm64, where the two ways below would
+	// otherwise differ in the last bit.
+	w00, w01 := float64((1-fx)*(1-fy)), float64(fx*(1-fy))
+	w10, w11 := float64((1-fx)*fy), float64(fx*fy)
+	// Nearly every sample has four valid cells in the block. This adds them up in
+	// the same order as below, so the result is the same to the bit.
+	if i, j := r-b.row, c-b.col; i >= 0 && j >= 0 && i+1 < b.rows && j+1 < b.cols {
+		k := i*b.cols + j
+		top, bottom := b.data[k:k+2], b.data[k+b.cols:k+b.cols+2]
+		sum := 0.0 // so that zeros do not add up to -0
+		sum += top[0] * w00
+		sum += top[1] * w01
+		sum += bottom[0] * w10
+		sum += bottom[1] * w11
+		if !math.IsNaN(sum) {
+			return sum / (w00 + w01 + w10 + w11), true
+		}
+	}
 	sum, weight := 0.0, 0.0
 	add := func(row, col int, w float64) {
 		if w == 0 {
@@ -530,10 +549,10 @@ func (b *block) bilinear(u, v float64) (float64, bool) {
 			weight += w
 		}
 	}
-	add(r, c, (1-fx)*(1-fy))
-	add(r, c+1, fx*(1-fy))
-	add(r+1, c, (1-fx)*fy)
-	add(r+1, c+1, fx*fy)
+	add(r, c, w00)
+	add(r, c+1, w01)
+	add(r+1, c, w10)
+	add(r+1, c+1, w11)
 	if weight < 0.5 {
 		return 0, false
 	}

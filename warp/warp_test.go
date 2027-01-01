@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"math/rand/v2"
 	"os"
 	"sort"
 	"testing"
@@ -476,5 +477,57 @@ func TestReadLimit(t *testing.T) {
 	dst := make([]float64, 4)
 	if err := Fill(context.Background(), r, Bilinear, w.Grid(), nil, dst, make([]bool, 4)); err == nil {
 		t.Error("no error")
+	}
+}
+
+// Most samples take a short cut, which must give the same bits as looking at
+// each of the four cells: at the edges of a block, next to cells without data,
+// on the lines between cells, and in a raster that wraps around the globe.
+func TestBilinearShortCut(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	plain := func(b *block, u, v float64) (float64, bool) {
+		fu, fv := math.Floor(u), math.Floor(v)
+		fx, fy := u-fu, v-fv
+		sum, weight := 0.0, 0.0
+		for i, w := range [4]float64{float64((1 - fx) * (1 - fy)), float64(fx * (1 - fy)), float64((1 - fx) * fy), float64(fx * fy)} {
+			if s := b.at(int(fv)+i/2, int(fu)+i%2); w != 0 && !math.IsNaN(s) {
+				sum += s * w
+				weight += w
+			}
+		}
+		if weight < 0.5 {
+			return 0, false
+		}
+		return sum / weight, true
+	}
+	const rows, cols = 7, 12
+	for _, period := range []int{0, cols - 2, cols, cols + 3} {
+		for _, holes := range []float64{0, 0.05, 0.6} {
+			b := &block{row: 40, col: 5, rows: rows, cols: cols, period: period, data: make([]float64, rows*cols), f: &mapping{}}
+			for i := range b.data {
+				switch b.data[i] = rng.NormFloat64() * 1000; {
+				case rng.Float64() < holes:
+					b.data[i] = math.NaN()
+				case i%5 == 0:
+					b.data[i] = math.Copysign(0, -1)
+				}
+			}
+			for range 100_000 {
+				u, v := 3+rng.Float64()*(cols+4), 38+rng.Float64()*(rows+4)
+				switch rng.IntN(8) {
+				case 0:
+					u = math.Floor(u)
+				case 1:
+					v = math.Floor(v)
+				case 2:
+					u, v = math.Floor(u), math.Floor(v)
+				}
+				got, ok := b.bilinear(u, v)
+				want, valid := plain(b, u, v)
+				if ok != valid || math.Float64bits(got) != math.Float64bits(want) {
+					t.Fatalf("period %d, holes %v: %v, %v is %v, %v, want %v, %v", period, holes, u, v, got, ok, want, valid)
+				}
+			}
+		}
 	}
 }
