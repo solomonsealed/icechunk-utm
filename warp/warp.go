@@ -93,13 +93,27 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 	exact := m.Exact()
 	nx, ny := d.subsamples()
 	var modes []float64
+	var l *lattice // of exact positions, where the mesh gave up
+	if exact {
+		l = newLattice(f)
+	}
 	for row := range g.Rows {
+		if exact {
+			l.move(row)
+		}
 		for col := range g.Cols {
 			i := row*g.Cols + col
 			if mask != nil && !mask[i] {
 				continue
 			}
-			u, v, ok := m.At(row, col)
+			var u, v float64
+			var ok bool
+			if exact {
+				c := l.node(1, 2*col+1)
+				u, v, ok = c.u, c.v, c.ok
+			} else {
+				u, v, ok = m.At(row, col)
+			}
 			if !ok {
 				continue
 			}
@@ -109,17 +123,9 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 				}
 				continue
 			}
-			// A sub-sample's position, a fraction of a cell from the centre: from
-			// the mesh's smooth mapping, or exactly where the mesh gave up.
-			at := func(ax, by float64) (float64, float64, bool) {
-				if exact {
-					return f.pos(float64(col)+0.5+ax, float64(row)+0.5+by)
-				}
-				return u + ax*d.uc + by*d.ur, v + ax*d.vc + by*d.vr, true
-			}
 			cx, cy := nx, ny
 			if exact {
-				if ld, ok := f.derivsAt(float64(col)+0.5, float64(row)+0.5); ok {
+				if ld, ok := l.derivs(col); ok {
 					cx, cy = ld.subsamples()
 				} else {
 					cx, cy = 1, 1
@@ -130,6 +136,20 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 					dst[i], valid[i] = val, true
 				}
 				continue
+			}
+			// A sub-sample's position, a fraction of a cell from the centre: from
+			// the mesh's smooth mapping, or where the mesh gave up, from the exact
+			// positions around the cell if it is smooth between them.
+			smooth := exact && l.smooth(col)
+			at := func(ax, by float64) (float64, float64, bool) {
+				switch {
+				case smooth:
+					u, v := l.inside(col, ax+0.5, by+0.5)
+					return u, v, true
+				case exact:
+					return f.pos(float64(col)+0.5+ax, float64(row)+0.5+by)
+				}
+				return u + ax*d.uc + by*d.ur, v + ax*d.vc + by*d.vr, true
 			}
 			sum, n := 0.0, 0
 			modes = modes[:0]
@@ -162,6 +182,82 @@ func Fill(ctx context.Context, r *Raster, k Kernel, g space.Grid, mask []bool, d
 		}
 	}
 	return nil
+}
+
+// A lattice holds the exact raster positions at the corners, the middles of the
+// sides and the centres of a row of grid cells. Neighbouring cells share them, so
+// each takes four, and one more to tell whether the mapping is smooth inside it.
+type lattice struct {
+	f     *mapping
+	row   int
+	lines [3][]latticeNode // the top of the cells, their middle and their bottom
+}
+
+// A latticeNode is one of the positions, which are half a cell apart.
+type latticeNode struct {
+	u, v      float64
+	known, ok bool
+}
+
+func newLattice(f *mapping) *lattice {
+	l := &lattice{f: f}
+	for i := range l.lines {
+		l.lines[i] = make([]latticeNode, 2*f.g.Cols+1)
+	}
+	return l
+}
+
+// move goes to a row of cells, which is the first one or follows the last.
+func (l *lattice) move(row int) {
+	l.row = row
+	l.lines[0], l.lines[2] = l.lines[2], l.lines[0]
+	clear(l.lines[1])
+	clear(l.lines[2])
+}
+
+// node returns the position half a cell times k to the right of the grid's edge.
+func (l *lattice) node(line, k int) *latticeNode {
+	n := &l.lines[line][k]
+	if !n.known {
+		n.u, n.v, n.ok = l.f.pos(float64(k)/2, float64(l.row)+float64(line)/2)
+		n.known = true
+	}
+	return n
+}
+
+// derivs returns the derivatives at a cell's centre, as derivsAt does.
+func (l *lattice) derivs(col int) (derivs, bool) {
+	w, e, n, s := l.node(1, 2*col), l.node(1, 2*col+2), l.node(0, 2*col+1), l.node(2, 2*col+1)
+	return derivs{e.u - w.u, e.v - w.v, s.u - n.u, s.v - n.v}, w.ok && e.ok && n.ok && s.ok
+}
+
+// smooth reports whether inside gives the positions in a cell. One more exact
+// position tells, which may be off by a thousandth of a raster cell. Over a pole,
+// and where the longitude jumps, it is off by far more.
+func (l *lattice) smooth(col int) bool {
+	for line := range l.lines {
+		for k := range 3 {
+			if !l.node(line, 2*col+k).ok {
+				return false
+			}
+		}
+	}
+	u, v, ok := l.f.pos(float64(col)+0.25, float64(l.row)+0.25)
+	iu, iv := l.inside(col, 0.25, 0.25)
+	return ok && math.Abs(iu-u) <= 1e-3 && math.Abs(iv-v) <= 1e-3
+}
+
+// inside interpolates biquadratically between the nine nodes of a cell, at a
+// fraction of the way across it and down.
+func (l *lattice) inside(col int, tx, ty float64) (u, v float64) {
+	wx := [3]float64{(2*tx - 1) * (tx - 1), 4 * tx * (1 - tx), tx * (2*tx - 1)}
+	wy := [3]float64{(2*ty - 1) * (ty - 1), 4 * ty * (1 - ty), ty * (2*ty - 1)}
+	for line, w := range wy {
+		n := l.lines[line][2*col:][:3]
+		u += w * (n[0].u*wx[0] + n[1].u*wx[1] + n[2].u*wx[2])
+		v += w * (n[0].v*wx[0] + n[1].v*wx[1] + n[2].v*wx[2])
+	}
+	return u, v
 }
 
 // commonest returns the commonest value, the smallest on a tie.
