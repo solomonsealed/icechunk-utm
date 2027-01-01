@@ -184,6 +184,22 @@ func TestBlockCacheFetchesOnce(t *testing.T) {
 	if got := fill(RasterOptions{Cache: cache, CacheKey: "other"}); len(got) != 4 {
 		t.Errorf("another raster: %v", got)
 	}
+
+	// Of the four chunks, any that the cache has already are not read again.
+	for have := range 1 << 4 {
+		s := openRaster(t, ds, RasterOptions{Cache: NewBlockCache(1 << 20)})
+		clear(store.reads)
+		for i := range 4 {
+			if have>>i&1 == 1 {
+				if _, err := s.read(t.Context(), i/2*45, i%2*65, 45, 65); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := s.read(t.Context(), 40, 60, 10, 10); err != nil || len(store.reads) != 4 || most(store.reads) != 1 {
+			t.Errorf("with chunks %04b in the cache: %v, %v", have, store.reads, err)
+		}
+	}
 	if got := fill(RasterOptions{Cache: NewBlockCache(5000)}); !maps.Equal(got, plain) {
 		t.Errorf("with a small cache: %v, without: %v", got, plain)
 	}

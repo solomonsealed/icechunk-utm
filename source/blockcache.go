@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/solomonsealed/zarr-go"
@@ -163,32 +164,44 @@ func (s *Raster) readCached(ctx context.Context, r region, b blocks) (*zarr.NDAr
 	return b.join(r, got), nil
 }
 
-// load reads the missing blocks with one call, so that a store can join their
-// requests. That never reads more chunks than a read of the region itself.
+// load reads the missing blocks and no others. It reads those that form a
+// rectangle with one call, so that a store can join their requests.
 func (b blocks) load(ctx context.Context, got []*zarr.NDArray, missing []int) error {
-	first, last := b.region(missing[0]), b.region(missing[len(missing)-1])
-	all := region{row: first.row, rows: last.row + last.rows - first.row}
-	left, right := b.s.grid.Cols, 0
+	lacks := make([]bool, len(got))
 	for _, i := range missing {
-		r := b.region(i)
-		left, right = min(left, r.col), max(right, r.col+r.cols)
-	}
-	all.col, all.cols = left, right-left
-	values, err := b.s.readRegion(ctx, all)
-	if err != nil {
-		return err
-	}
-	if size := values.DataType.Size; size <= 0 || len(values.Data) != all.rows*all.cols*size {
-		return fmt.Errorf("source: variable %q doesn't decode to numbers", b.s.v.Name)
-	}
-	if len(missing) == 1 {
-		got[missing[0]] = values
-		return nil
+		lacks[i] = true
 	}
 	for _, i := range missing {
-		r := b.region(i)
-		got[i] = newCells(r, values.DataType)
-		copyCells(got[i], r, values, all)
+		if !lacks[i] {
+			continue // part of an earlier rectangle
+		}
+		nr, nc := 1, 1
+		for i%b.nc+nc < b.nc && lacks[i+nc] {
+			nc++
+		}
+		for i+nr*b.nc < len(lacks) && !slices.Contains(lacks[i+nr*b.nc:i+nr*b.nc+nc], false) {
+			nr++
+		}
+		first, last := b.region(i), b.region(i+(nr-1)*b.nc+nc-1)
+		all := region{first.row, first.col, last.row + last.rows - first.row, last.col + last.cols - first.col}
+		values, err := b.s.readRegion(ctx, all)
+		if err != nil {
+			return err
+		}
+		if size := values.DataType.Size; size <= 0 || len(values.Data) != all.rows*all.cols*size {
+			return fmt.Errorf("source: variable %q doesn't decode to numbers", b.s.v.Name)
+		}
+		for k := range nr * nc {
+			j := i + k/nc*b.nc + k%nc
+			lacks[j] = false
+			if nr*nc == 1 {
+				got[j] = values
+				break
+			}
+			r := b.region(j)
+			got[j] = newCells(r, values.DataType)
+			copyCells(got[j], r, values, all)
+		}
 	}
 	return nil
 }
