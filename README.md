@@ -381,6 +381,10 @@ Other things to know:
 - `warp` holds the raster cells a chunk needs in memory, up to a limit it enforces. A
   source much finer than the layer, or a fine lat/lon grid under a polar window, hits
   the limit and fails rather than running out of memory.
+- Neighbouring grid chunks often need the same chunks of a raster. With a
+  `source.BlockCache` in `RasterOptions.Cache`, they are fetched and decoded once.
+  `icechunk-utm update` and the GLO-30 routers keep up to 256 MiB of them. Other
+  sources keep none unless you give them a cache.
 - A variable stored as int64 or uint64 passes through float64, so values past 2^53
   lose precision.
 - An export's overviews are the grid's own levels, so they stop at 1 km, and at the

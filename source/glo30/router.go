@@ -38,6 +38,20 @@ type Options struct {
 	// MaxRequests bounds all concurrent HTTP range reads, including their
 	// response bodies, across tile opens and sampling. Default 8.
 	MaxRequests int
+	// BlockBytes is the memory for decoded tile blocks, which neighbouring
+	// windows share. Default 256 MiB, and none if negative.
+	BlockBytes int64
+}
+
+// blockCache returns the router's cache of decoded blocks, nil for none.
+func blockCache(bytes int64) *source.BlockCache {
+	if bytes < 0 {
+		return nil
+	}
+	if bytes == 0 {
+		bytes = 256 << 20
+	}
+	return source.NewBlockCache(bytes)
 }
 
 // TileRaster is one selected catalog object and its pinned raster, valid
@@ -120,10 +134,11 @@ func NewRouter(ctx context.Context, c *Catalog, opts *Options) (*Router, error) 
 		Transport: &limitedTransport{base: transport, slots: make(chan struct{}, o.MaxRequests)},
 		Timeout:   timeout,
 	}
+	blocks := blockCache(o.BlockBytes)
 	r, err := newRouter(ctx, c, o.MaxTilesPerWindow, o.MaxWindows, o.CacheTiles, func(ctx context.Context, t Tile) (*source.Raster, error) {
 		obj := coghttp.Object{URL: u.JoinPath(t.Key).String(), ETag: t.ETag, Size: t.Size}
 		frame := copernicusFrame()
-		return coghttp.Open(ctx, obj, client, &source.RasterOptions{Frame: &frame})
+		return coghttp.Open(ctx, obj, client, &source.RasterOptions{Frame: &frame, Cache: blocks, CacheKey: t.Key})
 	})
 	if err != nil {
 		return nil, err
@@ -174,7 +189,8 @@ func (r *Router) Endpoint() string {
 // visit may sample the window. Missing catalog entries lead to an empty or
 // partial tile set; a failure to read a present locked object is an error.
 // The caller must use rasters within the callback only, so the live working
-// set is bounded by MaxWindows * MaxTilesPerWindow plus CacheTiles. Concurrent
+// set is bounded by MaxWindows * MaxTilesPerWindow plus CacheTiles, and the
+// decoded blocks that are kept by BlockBytes. Concurrent
 // callers wait for a window slot, with context cancellation. They share the
 // opening of a tile, and one that gives up doesn't fail the others. Failed
 // opens are never cached. The callback is invoked even when no tile is present.

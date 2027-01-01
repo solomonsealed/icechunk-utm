@@ -379,7 +379,7 @@ func update(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err := required(fs, "src", "var"); err != nil {
 		return err
 	}
-	opts := &source.RasterOptions{At: index}
+	opts := &source.RasterOptions{At: index, Cache: source.NewBlockCache(256 << 20)}
 	if opts.Kernel, err = kernelOf(*kernel); err != nil {
 		return err
 	}
