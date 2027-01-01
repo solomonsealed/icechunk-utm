@@ -302,20 +302,39 @@ func (r *Reader) Mosaic(ctx context.Context, layer string, target space.Grid, op
 
 // mosaic warps one level onto a target whose cells belong to zones.
 func (r *Reader) mosaic(ctx context.Context, l *layerInfo, v *varInfo, at []uint64, target space.Grid, zones []space.Zone, level space.Level, kernel warp.Kernel) ([]float64, error) {
+	// Each zone fills the block of the target that holds its cells, and not all of
+	// it: near a pole there are sixty of them.
+	type block struct{ row, rowEnd, col, colEnd int }
+	var blocks [space.UPSSouth + 1]block
 	out := make([]float64, len(zones))
-	var used [space.UPSSouth + 1]bool
 	for i, z := range zones {
-		out[i], used[z] = math.NaN(), true
+		out[i] = math.NaN()
+		row, col := i/target.Cols, i%target.Cols
+		b := &blocks[z]
+		if b.rowEnd == 0 {
+			*b = block{row, row + 1, col, col + 1}
+		}
+		b.rowEnd, b.col, b.colEnd = row+1, min(b.col, col), max(b.colEnd, col+1)
 	}
-	mask := make([]bool, len(out))
-	dst := make([]float64, len(out))
-	valid := make([]bool, len(out))
+	var dst []float64
+	var mask, valid []bool
 	for _, z := range l.zones {
-		if !used[z] {
+		b := blocks[z]
+		if b.rowEnd == 0 {
 			continue
 		}
+		part := space.Grid{CRS: target.CRS, Transform: target.Transform, Rows: b.rowEnd - b.row, Cols: b.colEnd - b.col}
+		part.Transform[2], part.Transform[5] = target.Transform.Apply(float64(b.col), float64(b.row))
+		n := part.Rows * part.Cols
+		if cap(dst) < n {
+			dst, mask, valid = make([]float64, n), make([]bool, n), make([]bool, n)
+		}
+		dst, mask, valid = dst[:n], mask[:n], valid[:n]
+		clear(valid)
+		// place returns the index of a cell of the block in the target.
+		place := func(i int) int { return (b.row+i/part.Cols)*target.Cols + b.col + i%part.Cols }
 		for i := range mask {
-			mask[i] = zones[i] == z
+			mask[i] = zones[place(i)] == z
 		}
 		a, c, err := r.open(ctx, l, z, level, v.Name)
 		if err != nil {
@@ -335,13 +354,12 @@ func (r *Reader) mosaic(ctx context.Context, l *layerInfo, v *varInfo, at []uint
 				return p.Float64s(), nil
 			},
 		}
-		clear(valid)
-		if err := warp.Fill(ctx, raster, kernel, target, mask, dst, valid); err != nil {
+		if err := warp.Fill(ctx, raster, kernel, part, mask, dst, valid); err != nil {
 			return nil, err
 		}
 		for i, ok := range valid {
 			if ok {
-				out[i] = dst[i]
+				out[place(i)] = dst[i]
 			}
 		}
 	}

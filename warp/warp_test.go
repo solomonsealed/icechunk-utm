@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -528,6 +529,105 @@ func TestBilinearShortCut(t *testing.T) {
 					t.Fatalf("period %d, holes %v: %v, %v is %v, %v, want %v, %v", period, holes, u, v, got, ok, want, valid)
 				}
 			}
+		}
+	}
+}
+
+// Cells that are much larger than the raster's, such as 10 km ones over a raster
+// of 1 km, take many samples but few projections: neighbours share positions, and
+// samples are interpolated between them. The values are those of samples at exact
+// positions, next to a pole too.
+func TestLargeCells(t *testing.T) {
+	laea := func(lon, lat float64) *geozarr.CRS {
+		crs, err := geozarr.ParseProjString(fmt.Sprintf("+proj=laea +lon_0=%g +lat_0=%g +ellps=WGS84", lon, lat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return crs
+	}
+	// Waves of 20 km on a raster of a tenth of a degree at most.
+	wave := func(x, y float64) float64 { return 100 * math.Sin(x/3) * math.Cos(y/4) }
+	for _, c := range []struct {
+		name    string
+		raster  space.Grid
+		crs     *geozarr.CRS
+		size    float64
+		kernel  Kernel
+		perCell float64 // projections at most
+		off     float64 // difference in the values at most, of 200
+	}{
+		{"zone", space.Grid{CRS: space.Zone(32).CRS(), Transform: geozarr.Affine{1000, 0, 100_000, 0, -1000, 5_900_000}, Rows: 800, Cols: 800}, laea(9, 50), 10_000, Bilinear, 8, 1e-4},
+		{"zone, mode", space.Grid{CRS: space.Zone(32).CRS(), Transform: geozarr.Affine{1000, 0, 100_000, 0, -1000, 5_900_000}, Rows: 800, Cols: 800}, laea(9, 50), 7_000, Mode, 8, 0},
+		{"degrees", space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{0.02, 0, 0, 0, -0.02, 56}, Rows: 600, Cols: 900}, laea(9, 50), 10_000, Bilinear, 8, 1e-4},
+		{"pole", space.Grid{CRS: space.LonLatCRS(), Transform: geozarr.Affine{0.1, 0, -180, 0, -0.1, 90}, Rows: 400, Cols: 3600}, laea(0, 90), 50_000, Bilinear, 60, 0.05},
+	} {
+		vals := make([]float64, c.raster.Rows*c.raster.Cols)
+		for i := range vals {
+			row, col := i/c.raster.Cols, i%c.raster.Cols
+			vals[i] = wave(float64(row), float64(min(col, c.raster.Cols-col))) // the same at both ends
+			if row/20%5 == 2 && col/20%5 == 3 {
+				vals[i] = math.NaN()
+			}
+			if c.kernel == Mode {
+				vals[i] = math.Round(vals[i] / 50)
+			}
+		}
+		r := memoryRaster(c.raster, vals)
+		calls := 0
+		r.Shift = func(lon, lat float64) (float64, float64, bool) { calls++; return lon, lat, true }
+		const n = 40
+		g := space.Grid{CRS: c.crs, Transform: geozarr.Affine{c.size, 0, -c.size * n / 2, 0, -c.size, c.size * n / 2}, Rows: n, Cols: n}
+		dst, valid := make([]float64, n*n), make([]bool, n*n)
+		if err := Fill(t.Context(), r, c.kernel, g, nil, dst, valid); err != nil {
+			t.Fatal(err)
+		}
+		perCell := float64(calls) / (n * n)
+
+		// The same with every sample projected.
+		f, err := newMapping(r, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &block{f: f, rows: c.raster.Rows, cols: c.raster.Cols, period: f.period, data: vals}
+		cells, differ, worst := 0, 0, 0.0
+		for i := range dst {
+			row, col := i/n, i%n
+			d, ok := f.derivsAt(float64(col)+0.5, float64(row)+0.5)
+			if !ok {
+				t.Fatalf("%s: no derivatives at %d, %d", c.name, row, col)
+			}
+			nx, ny := d.subsamples()
+			if nx*ny < 9 {
+				t.Fatalf("%s: a cell takes only %d x %d samples", c.name, nx, ny)
+			}
+			sum, count, all := 0.0, 0, []float64(nil)
+			for k := range nx * ny {
+				u, v, _ := f.pos(float64(col)+(float64(k%nx)+0.5)/float64(nx), float64(row)+(float64(k/nx)+0.5)/float64(ny))
+				if c.kernel == Mode {
+					if z := b.nearest(u, v); !math.IsNaN(z) {
+						all, count = append(all, z), count+1
+					}
+				} else if z, ok := b.bilinear(u, v); ok {
+					sum, count = sum+z, count+1
+				}
+			}
+			if want := count > 0 && 2*count >= nx*ny; valid[i] != want {
+				t.Errorf("%s: cell %d, %d is valid: %t, want %t", c.name, row, col, valid[i], want)
+				continue
+			} else if !want {
+				continue
+			}
+			cells++
+			if c.kernel == Mode {
+				if dst[i] != commonest(all) {
+					differ++ // a sample on the other side of an edge can decide
+				}
+				continue
+			}
+			worst = max(worst, math.Abs(dst[i]-sum/float64(count)))
+		}
+		if cells < n*n/2 || worst > c.off || differ > cells/100 || perCell > c.perCell {
+			t.Errorf("%s: %d cells, off by %.2g, %d other modes, %.1f projections a cell", c.name, cells, worst, differ, perCell)
 		}
 	}
 }
