@@ -2,7 +2,8 @@
 // zone grids the points themselves onto its own lattice, after a datum shift,
 // with copc-go's grid, as PDAL's writers.gdal grids them: no value is
 // resampled twice. A window reads the octree's nodes it reaches one at a
-// time, so a file needn't fit in memory.
+// time, and a Cache of limited size keeps them for the next window, so a file
+// needn't fit in memory.
 package copcsrc
 
 import (
@@ -26,7 +27,8 @@ type Options struct {
 	Stat grid.Stat
 	// Keep, if set, picks the points to count: the ground's, class 2, for an
 	// elevation model, say. It must allow concurrent calls when Update runs
-	// more than one chunk at a time.
+	// more than one chunk at a time, and must not change the points, which other
+	// windows use too.
 	Keep func(p *las.Points, i int) bool
 	// Fields are the columns Keep reads besides X, Y and Z, such as
 	// las.Classification.
@@ -49,6 +51,9 @@ type Options struct {
 	// Geoids relate the vertical datums Shift moves heights between, the
 	// file's and its layer's, to ellipsoidal heights.
 	Geoids []source.Geoid
+	// Cache keeps decoded nodes for the next windows. If nil, the source gets
+	// one of DefaultCacheBytes.
+	Cache *Cache
 }
 
 // A Source is a COPC file as a source: a utmdb.Source, and a utmdb.Shifter.
@@ -92,7 +97,11 @@ func New(f *copc.File, opts *Options) (*Source, error) {
 		}
 	}
 	frame := source.FrameOf(crs, crs.VerticalDatum, opts.Frame)
-	return &Source{f: f, opts: *opts, crs: crs, nativeFrame: frame, frame: frame, shift: &source.Shift{}}, nil
+	s := &Source{f: f, opts: *opts, crs: crs, nativeFrame: frame, frame: frame, shift: &source.Shift{}}
+	if s.opts.Cache == nil {
+		s.opts.Cache = NewCache(DefaultCacheBytes)
+	}
+	return s, nil
 }
 
 // Frame implements utmdb.Source.
@@ -225,7 +234,7 @@ func (s *Source) Fill(ctx context.Context, w space.Window, dst []float64, valid 
 		return err
 	}
 	for _, e := range nodes {
-		p, err := s.f.ReadNode(ctx, e, las.XYZ|s.opts.Fields)
+		p, err := s.opts.Cache.read(ctx, s.f, e, las.XYZ|s.opts.Fields)
 		if err != nil {
 			return err
 		}

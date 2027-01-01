@@ -27,6 +27,15 @@ const utm33 = `PROJCS["WGS 84 / UTM zone 33N",GEOGCS["WGS 84",DATUM["WGS_1984",S
 // vegetation above it.
 func cloud(t *testing.T) *copc.File {
 	t.Helper()
+	f, err := copc.Open(t.Context(), cloudStore(t), "out.copc.laz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func cloudStore(t *testing.T) *zarr.MemoryStore {
+	t.Helper()
 	ctx := context.Background()
 	const n = 60_000
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -68,11 +77,7 @@ func cloud(t *testing.T) *copc.File {
 	if err := store.Set(ctx, "out.copc.laz", out.Data); err != nil {
 		t.Fatal(err)
 	}
-	f, err := copc.Open(ctx, store, "out.copc.laz", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f
+	return store
 }
 
 func ground(p *las.Points, i int) bool { return p.Classification[i] == 2 }
