@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/icechunk-utm/space"
 	"github.com/solomonsealed/icechunk-utm/warp"
 )
@@ -50,6 +51,9 @@ type rasterMosaicTile struct {
 type mosaicBandTile struct {
 	tile int
 	col  int
+	// alone reports that no other tile of the band holds a post of this one,
+	// so a post read from it needs no comparison.
+	alone bool
 }
 
 // mosaicBand is a consecutive set of source rows having the same available
@@ -129,10 +133,24 @@ func NewRasterMosaic(tiles []MosaicTile) (*RasterMosaic, error) {
 			b.tiles = append(b.tiles, mosaicBandTile{tile: j, col: col})
 		}
 		if len(b.tiles) > 0 {
+			for j := range b.tiles {
+				b.tiles[j].alone = m.alone(&b, j)
+			}
 			m.bands = append(m.bands, b)
 		}
 	}
 	return m, nil
+}
+
+// alone reports whether tile j of a band shares no column with another.
+func (m *RasterMosaic) alone(b *mosaicBand, j int) bool {
+	t := b.tiles[j]
+	for k, o := range b.tiles {
+		if k != j && (periodicCol(o.col-t.col, b.period) < m.tiles[t.tile].cols || periodicCol(t.col-o.col, b.period) < m.tiles[o.tile].cols) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *RasterMosaic) band(row int) *mosaicBand {
@@ -150,6 +168,11 @@ func (m *RasterMosaic) band(row int) *mosaicBand {
 func (m *RasterMosaic) finestSpacing(south, north, centreLon, west, east float64) float64 {
 	first := int(math.Floor((m.north - north) / m.dy))
 	last := int(math.Floor((m.north-south)/m.dy)) + 1
+	// Inside one band there is nothing to choose. If its tiles are all out of
+	// reach, no sample of the cell is valid, whatever their density.
+	if b := m.band(first); b != nil && last < b.end {
+		return b.dx
+	}
 	dx := math.Inf(1)
 	for _, b := range m.bands {
 		if b.end <= first || b.first > last || b.dx >= dx {
@@ -187,6 +210,41 @@ type mosaicSampler struct {
 	ctx    context.Context
 	blocks map[mosaicBlockKey]mosaicReadBlock
 	cells  int
+	near   mosaicNear
+}
+
+// mosaicNear is the block that held the last post read, if no other tile of
+// its band holds the same posts. Nearly every sample has its four posts in it.
+type mosaicNear struct {
+	band       *mosaicBand
+	row, col   int // of the block's first post, in the band's columns
+	rows, cols int
+	values     []float64
+}
+
+// sample interpolates between four valid posts of the block as bilinear does,
+// term by term, so that a value doesn't depend on which of the two found it.
+func (n *mosaicNear) sample(lon, v float64) (float64, bool) {
+	if n.band == nil {
+		return 0, false
+	}
+	u := space.WrapLon(lon-n.band.lon) / n.band.dx
+	row, col := int(math.Floor(v)), int(math.Floor(u))
+	r, c := row-n.row, col-n.col
+	if r < 0 || c < 0 || r+1 >= n.rows || c+1 >= n.cols {
+		return 0, false
+	}
+	fx, fy := u-float64(col), v-float64(row)
+	var sum, weight float64
+	for j, wy := range [2]float64{1 - fy, fy} {
+		posts := n.values[(r+j)*n.cols+c:][:2]
+		for i, wx := range [2]float64{1 - fx, fx} {
+			w := float64(wx * wy)
+			sum += posts[i] * w
+			weight += w
+		}
+	}
+	return sum / weight, !math.IsNaN(sum)
 }
 
 func (s *mosaicSampler) pixel(tile, row, col int) (float64, error) {
@@ -230,6 +288,15 @@ func (s *mosaicSampler) post(b *mosaicBand, row, col int) (float64, error) {
 		if err != nil {
 			return 0, err
 		}
+		if p.alone {
+			key := mosaicBlockKey{p.tile, (row - t.row) / t.blockRows * t.blockRows, c / t.blockCols * t.blockCols}
+			block := s.blocks[key]
+			// Only the block's rows in this band: the next can have other tiles.
+			top := t.row + key.row
+			first, end := max(top, b.first), min(top+len(block.values)/block.cols, b.end)
+			s.near = mosaicNear{band: b, row: first, col: col - c + key.col, rows: end - first, cols: block.cols, values: block.values[(first-top)*block.cols:]}
+			return v, nil
+		}
 		if math.IsNaN(v) {
 			continue
 		}
@@ -243,6 +310,9 @@ func (s *mosaicSampler) post(b *mosaicBand, row, col int) (float64, error) {
 
 func (s *mosaicSampler) bilinear(lon, lat float64) (float64, bool, error) {
 	v := (s.m.north - lat) / s.m.dy
+	if z, ok := s.near.sample(lon, v); ok {
+		return z, true, nil
+	}
 	row := int(math.Floor(v))
 	fy := v - float64(row)
 	var sum, weight float64
@@ -258,7 +328,7 @@ func (s *mosaicSampler) bilinear(lon, lat float64) (float64, bool, error) {
 		col := int(math.Floor(u))
 		fx := u - float64(col)
 		for i, wx := range [2]float64{1 - fx, fx} {
-			w := wx * wy
+			w := float64(wx * wy)
 			if w == 0 {
 				continue
 			}
@@ -283,10 +353,97 @@ type mosaicPosition struct {
 	ok       bool
 }
 
-func mosaicPoint(g space.Grid, col, row float64) mosaicPosition {
-	x, y := g.Transform.Apply(col, row)
-	lon, lat, err := g.CRS.Inverse(x, y)
+// positionCells is the side in cells of the squares whose positions are
+// interpolated together. The squares lie on multiples of it in the zone's own
+// rows and columns, so a cell's position doesn't depend on the window.
+const positionCells = 16
+
+// mosaicPositions gives the longitude and latitude of any point of a window. In
+// each square it projects nine points exactly and interpolates biquadratically
+// between them, if that agrees with the exact inverse at four more points to a
+// hundred-thousandth of the distance between two source rows, 0.3 mm for GLO-30.
+// Elsewhere, as within about 60 km of a pole at 25 m, every position is exact.
+// Which tiles a window has makes no difference, because the router can split
+// windows.
+type mosaicPositions struct {
+	l       space.Layout
+	crs     *geozarr.CRS
+	tol     float64 // degrees of latitude
+	first   uint64  // the first square's column
+	row     uint64  // the row of squares held
+	squares []positionSquare
+}
+
+type positionSquare struct {
+	smooth   bool
+	lon, lat [9]float64
+}
+
+func newMosaicPositions(m *RasterMosaic, w space.Window) *mosaicPositions {
+	p := &mosaicPositions{l: w.Layout(), crs: w.Zone.CRS(), tol: 1e-5 * m.dy, first: w.Col / positionCells, row: math.MaxUint64}
+	p.squares = make([]positionSquare, (w.Col+w.Cols-1)/positionCells-p.first+1)
+	return p
+}
+
+// exact inverts the point at a fractional row and column of the zone's array.
+func (p *mosaicPositions) exact(row, col uint64, fx, fy float64) mosaicPosition {
+	c := p.l.Level.Cell()
+	lon, lat, err := p.crs.Inverse(p.l.XEdge(col)+fx*c, p.l.YEdge(row)-fy*c)
 	return mosaicPosition{lon: lon, lat: lat, ok: err == nil && !math.IsNaN(lon) && !math.IsNaN(lat) && !math.IsInf(lon, 0) && !math.IsInf(lat, 0)}
+}
+
+// quadratic returns the weights of the nodes at 0, 1/2 and 1.
+func quadratic(t float64) [3]float64 {
+	return [3]float64{(2*t - 1) * (t - 1), 4 * t * (1 - t), t * (2*t - 1)}
+}
+
+func (q *positionSquare) at(tx, ty float64) mosaicPosition {
+	wx, wy := quadratic(tx), quadratic(ty)
+	p := mosaicPosition{ok: true}
+	for j, w := range wy {
+		lon, lat := q.lon[3*j:][:3], q.lat[3*j:][:3]
+		p.lon += w * (lon[0]*wx[0] + lon[1]*wx[1] + lon[2]*wx[2])
+		p.lat += w * (lat[0]*wx[0] + lat[1]*wx[1] + lat[2]*wx[2])
+	}
+	return p
+}
+
+// load works out the squares that hold a row of cells.
+func (p *mosaicPositions) load(row uint64) {
+	if row/positionCells == p.row {
+		return
+	}
+	p.row = row / positionCells
+	r0 := p.row * positionCells
+	for i := range p.squares {
+		c0 := (p.first + uint64(i)) * positionCells
+		q := &p.squares[i]
+		q.smooth = false
+		mid := p.exact(r0, c0, positionCells/2, positionCells/2)
+		smooth := mid.ok
+		for k := 0; k < 9 && smooth; k++ {
+			e := p.exact(r0, c0, float64(k%3)*positionCells/2, float64(k/3)*positionCells/2)
+			q.lon[k], q.lat[k], smooth = mid.lon+space.WrapLon(e.lon-mid.lon), e.lat, e.ok
+		}
+		for _, t := range [4][2]float64{{0.25, 0.25}, {0.75, 0.25}, {0.25, 0.75}, {0.75, 0.75}} {
+			if !smooth {
+				break
+			}
+			e, got := p.exact(r0, c0, t[0]*positionCells, t[1]*positionCells), q.at(t[0], t[1])
+			dlon := math.Abs(space.WrapLon(got.lon-e.lon)) * math.Cos(mid.lat*math.Pi/180)
+			smooth = e.ok && dlon <= p.tol && math.Abs(got.lat-e.lat) <= p.tol
+		}
+		q.smooth = smooth
+	}
+}
+
+// at returns a point of a cell: 0, 0 is its northwest corner.
+func (p *mosaicPositions) at(row, col uint64, fx, fy float64) mosaicPosition {
+	q := &p.squares[col/positionCells-p.first]
+	if !q.smooth {
+		return p.exact(row, col, fx, fy)
+	}
+	return q.at((float64(col%positionCells)+fx)/positionCells, (float64(row%positionCells)+fy)/positionCells)
 }
 
 func mosaicSubsamples(dlon, dlat, dx, dy float64) int {
@@ -336,34 +493,36 @@ func (m *RasterMosaic) Fill(ctx context.Context, w space.Window, dst []float64, 
 	if w.Row >= rows || w.Col >= cols || w.Rows > rows-w.Row || w.Cols > cols-w.Col {
 		return fmt.Errorf("source: raster mosaic destination window outside grid")
 	}
-	g := w.Grid()
 	s := mosaicSampler{m: m, ctx: ctx, blocks: map[mosaicBlockKey]mosaicReadBlock{}}
-	// Reuse shared exact corner positions between neighboring cells, both
-	// for their local sampling derivatives and the latitude range.
-	top, bottom := make([]mosaicPosition, g.Cols+1), make([]mosaicPosition, g.Cols+1)
-	for col := range top {
-		top[col] = mosaicPoint(g, float64(col), 0)
-	}
-	for row := range g.Rows {
+	pos := newMosaicPositions(m, w)
+	nrows, ncols := int(w.Rows), int(w.Cols)
+	for row := range nrows {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for col := range bottom {
-			bottom[col] = mosaicPoint(g, float64(col), float64(row+1))
-		}
-		for col := range g.Cols {
-			centre := mosaicPoint(g, float64(col)+0.5, float64(row)+0.5)
+		ar := w.Row + uint64(row)
+		pos.load(ar)
+		var left [2]mosaicPosition // the previous cell's eastern corners
+		for col := range ncols {
+			ac := w.Col + uint64(col)
+			// Neighbours in one square share corners.
+			corners := [4]mosaicPosition{left[0], pos.at(ar, ac, 1, 0), left[1], pos.at(ar, ac, 1, 1)}
+			if col == 0 || ac%positionCells == 0 {
+				corners[0], corners[2] = pos.at(ar, ac, 0, 0), pos.at(ar, ac, 0, 1)
+			}
+			left = [2]mosaicPosition{corners[1], corners[3]}
+			centre := pos.at(ar, ac, 0.5, 0.5)
 			if !centre.ok {
 				continue
 			}
-			nx, ny := m.subsamples(centre, [4]mosaicPosition{top[col], top[col+1], bottom[col], bottom[col+1]})
+			nx, ny := m.subsamples(centre, corners)
 			var sum float64
 			var n int
 			for j := range ny {
 				for i := range nx {
 					p := centre
 					if nx != 1 || ny != 1 {
-						p = mosaicPoint(g, float64(col)+(float64(i)+0.5)/float64(nx), float64(row)+(float64(j)+0.5)/float64(ny))
+						p = pos.at(ar, ac, (float64(i)+0.5)/float64(nx), (float64(j)+0.5)/float64(ny))
 					}
 					if !p.ok {
 						continue
@@ -379,11 +538,10 @@ func (m *RasterMosaic) Fill(ctx context.Context, w space.Window, dst []float64, 
 				}
 			}
 			if n > 0 && 2*n >= nx*ny {
-				i := row*g.Cols + col
+				i := row*ncols + col
 				dst[i], valid[i] = sum/float64(n), true
 			}
 		}
-		top, bottom = bottom, top
 	}
 	return nil
 }

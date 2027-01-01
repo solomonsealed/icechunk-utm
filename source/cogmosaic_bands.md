@@ -64,19 +64,26 @@ valid post taking precedence over an invalid one. Mixed longitude spacing
 on the same occupied latitude row or off-lattice offsets are refused;
 the verified public trimmed COGs avoid that overlapping-row ambiguity.
 
-For a projected destination cell, exact inverted corner coordinates set
+For a projected destination cell, its inverted corner coordinates set
 the per-axis sampling density from the larger edge changes and the finest
 contributing native row spacing. A one-post longitude halo admits tiles
 whose neighboring posts may contribute. A tile outside the cell's
 possible latitude and longitude sample support does not change its density.
-Within the cell, use exact inverse positions of the evenly spaced
-subsample centres, capped at eight samples per axis, and average at least
-half valid samples. This follows the existing warp validity and bounded
+Within the cell, use the positions of the evenly spaced subsample centres,
+capped at eight samples per axis, and average at least half valid samples. This follows the existing warp validity and bounded
 supersampling policy with local derivatives suitable for changing row
 spacing. The existing single-lattice `COGMosaic` retains its original
 `warp.Fill` path. The mixed sampler reads actual source posts directly,
 including on a uniform band, so a router need not change algorithms at
 chunk boundaries.
+
+Positions come from squares of 16 × 16 cells. Each has nine exactly inverted
+points and a biquadratic between them. Four more exact points check it: if one
+is off by more than a hundred-thousandth of the latitude spacing, 0.3 mm for
+GLO-30, every position in the square is inverted on its own. At 25 m that
+happens within about 60 km of a pole. The squares lie on multiples of 16 in the
+zone's own rows and columns, and the tolerance does not depend on the tiles, so
+a cell has the same value in whichever window it is filled.
 
 The caller includes source tiles covering the full destination cell extent
 and the original post interpolation halo. The GLO-30 maximum longitude
