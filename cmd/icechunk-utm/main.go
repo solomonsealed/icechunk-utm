@@ -32,9 +32,12 @@ import (
 	"maps"
 	"math"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -73,7 +76,10 @@ const service = "icechunk-utm-cli/0"
 type usageError struct{ error }
 
 func main() {
-	err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr)
+	// Ctrl-C lets a command remove what it has begun to write. A second one ends it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	var ue usageError
 	switch {
 	case err == nil, errors.Is(err, flag.ErrHelp):
@@ -636,11 +642,10 @@ func read(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if name == "" {
 		name = pos[1]
 	}
-	store := zarr.NewLocalStore(*out)
+	if err := writePieces(ctx, zarr.NewLocalStore(*out), name, pieces); err != nil {
+		return err
+	}
 	for _, p := range pieces {
-		if err := writePiece(ctx, store, name, p); err != nil {
-			return err
-		}
 		fmt.Fprintf(stdout, "%s/%s  EPSG:%d  %d x %d\n", *out, p.Window.Zone, p.Window.Zone.EPSG(), p.Window.Rows, p.Window.Cols)
 	}
 	return nil
@@ -680,6 +685,48 @@ var conventions = []any{
 		"name":        "spatial:",
 		"description": "Spatial coordinate information",
 	},
+}
+
+// writePieces writes each piece to a group of its own, or none: if it fails, or
+// is interrupted, it removes the groups that it has begun, and the store is as
+// it was.
+func writePieces(ctx context.Context, store *zarr.LocalStore, name string, pieces []*utmdb.Piece) (err error) {
+	for _, p := range pieces {
+		zone := p.Window.Zone.String()
+		if inside, err := store.ListDir(ctx, zone+"/"); err != nil {
+			return err
+		} else if len(inside) > 0 {
+			return fmt.Errorf("%w: %q", zarr.ErrExists, zone)
+		}
+	}
+	const root = "zarr.json" // it lists all groups
+	before, had, err := store.Get(ctx, root, zarr.ByteRange{})
+	if err != nil {
+		return err
+	}
+	begun := 0
+	defer func() {
+		if err == nil {
+			return
+		}
+		ctx := context.WithoutCancel(ctx)
+		for _, p := range pieces[:begun] {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(store.Root(), p.Window.Zone.String())))
+		}
+		if had {
+			err = errors.Join(err, store.Set(ctx, root, before))
+			return
+		}
+		err = errors.Join(err, store.Delete(ctx, root))
+		os.Remove(store.Root()) // if nothing else is in it
+	}()
+	for _, p := range pieces {
+		begun++
+		if err := writePiece(ctx, store, name, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writePiece writes a piece's physical values, NaN for no data, as a dataset
