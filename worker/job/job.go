@@ -11,9 +11,12 @@
 package job
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"sync/atomic"
@@ -107,6 +110,24 @@ type Icechunk struct {
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// Parse reads a job from JSON and validates it. It refuses a field that it
+// doesn't know, such as a misspelt one: the job wouldn't do what was written.
+func Parse(b []byte) (*Job, error) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	var j Job
+	if err := d.Decode(&j); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: more than one JSON value", ErrInvalid)
+	}
+	if err := j.Validate(); err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
 
 // Validate checks what can be checked without opening anything.
 func (j *Job) Validate() error {

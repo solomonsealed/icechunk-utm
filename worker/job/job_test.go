@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -69,6 +70,35 @@ func TestValidate(t *testing.T) {
 	for s, want := range bad {
 		err := parse(t, s).Validate()
 		if !errors.Is(err, ErrInvalid) || !Permanent(err) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want ErrInvalid about %s", s, err, want)
+		}
+	}
+}
+
+// A job with a field that nobody knows would do something other than what was
+// written. Only provenance is free.
+func TestParse(t *testing.T) {
+	free := `{"id": "l", "layer": {"name": "s", "data_type": "float32", "native": "25m", "dims": [{"name": "band", "size": 2}], "provenance": {"scale": {"of": 1}}}}`
+	for _, s := range []string{layerJob, free} {
+		if j, err := Parse([]byte(s)); err != nil || !reflect.DeepEqual(j, parse(t, s)) {
+			t.Errorf("%s: %+v, %v", s, j, err)
+		}
+	}
+	plane := `{"box": ` + seamBox + `, "value": 1}`
+	for s, want := range map[string]string{
+		`{"id": "x", "job": 1, "update": {"layer": "s", "source": {"plane": ` + plane + `}}}`:                           `"job"`,
+		`{"id": "x", "update": {"layer": "s", "marge": "add", "source": {"plane": ` + plane + `}}}`:                     `"marge"`,
+		`{"id": "x", "update": {"layer": "s", "source": {"plane": ` + plane + `, "crs": "EPSG:4326"}}}`:                 `"crs"`,
+		`{"id": "x", "update": {"layer": "s", "source": {"plane": {"box": ` + seamBox + `, "val": 1}}}}`:                `"val"`,
+		`{"id": "x", "update": {"layer": "s", "source": {"icechunk": {"prefix": "p", "variable": "v", "group": "g"}}}}`: `"group"`,
+		`{"id": "x", "layer": {"name": "s", "data_type": "int32", "fill": 0, "native": "25m", "scale": 0.01}}`:          `"scale"`,
+		`{"id": "x", "layer": {"name": "s", "data_type": "int32", "fill": 0, "native": "25m", "dims": [{"nam": "b"}]}}`: `"nam"`,
+		`{"id": "x", "layer": {"name": "s", "data_type": "float32", "native": "25m", "spatial_chunk": "250"}}`:          "spatial_chunk",
+		layerJob + ` {"id": "y"}`: "more than one",
+		`{"id": "x"`:              "unexpected EOF",
+		`{"id": "x"}`:             "exactly one of layer and update",
+	} {
+		if _, err := Parse([]byte(s)); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want ErrInvalid about %s", s, err, want)
 		}
 	}
