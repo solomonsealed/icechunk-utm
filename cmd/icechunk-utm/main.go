@@ -3,7 +3,7 @@
 //	icechunk-utm init      <repo>
 //	icechunk-utm layer add <repo> <name> -dtype int32 -fill -2147483648 -scale 0.01 -units m -native 25m
 //	icechunk-utm update    <repo> <layer> -src <zarr or icechunk> -var dem -job 2026-11-02-a
-//	icechunk-utm overviews <repo> <layer> [-since ref]
+//	icechunk-utm overviews <repo> <layer> [-since ref] [-concurrency n]
 //	icechunk-utm locate    <lon> <lat>
 //	icechunk-utm read      <repo> <layer> -bbox west,south,east,north -level 25m -o piece.zarr
 //	icechunk-utm export    <repo> <layer> -bbox west,south,east,north -level 25m -o window.tif
@@ -522,8 +522,9 @@ func printResult(w io.Writer, res *utmdb.Result) error {
 }
 
 func overviews(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlags("overviews", "<repo> <layer> [-since ref]", stderr)
+	fs := newFlags("overviews", "<repo> <layer> [-since ref] [-concurrency n]", stderr)
 	since := fs.String("since", "", "the branch, tag or snapshot whose overviews are current: by default what the layer's last rebuild reflects")
+	concurrency := fs.Int("concurrency", 1, "chunks worked on at once")
 	pos, err := parse(fs, args, 2)
 	if err != nil {
 		return err
@@ -532,7 +533,7 @@ func overviews(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
-	opts := &utmdb.OverviewOptions{}
+	opts := &utmdb.OverviewOptions{Concurrency: *concurrency}
 	if *since != "" {
 		v, err := version(ctx, db.Repository(), *since)
 		if err != nil {

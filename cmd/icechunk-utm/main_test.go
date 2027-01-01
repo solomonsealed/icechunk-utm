@@ -220,7 +220,7 @@ func TestCommands(t *testing.T) {
 		t.Error("read wrote over an earlier read")
 	}
 
-	out = cli(t, "overviews", world, "elevation")
+	out = cli(t, "overviews", world, "elevation", "-concurrency", "4")
 	if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 3 || !snapshotLine.MatchString(lines[0]) {
 		t.Fatalf("overviews printed\n%s", out)
 	}
