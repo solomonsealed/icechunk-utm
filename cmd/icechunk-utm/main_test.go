@@ -7,7 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -545,5 +548,77 @@ func TestLocations(t *testing.T) {
 		if _, err := openStore(loc); err == nil {
 			t.Errorf("%s: no error", loc)
 		}
+	}
+}
+
+// stoppedOnce ends as soon as a file is there, as if the command was stopped then.
+type stoppedOnce struct {
+	context.Context
+	file string
+}
+
+func (c stoppedOnce) Err() error {
+	if _, err := os.Stat(c.file); err == nil {
+		return context.Canceled
+	}
+	return nil
+}
+
+// files returns the content of each file below a directory.
+func files(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		out[p] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A read that is stopped in its second zone leaves the store as it was, and the
+// same command then succeeds. One that finds a zone there writes nothing.
+func TestReadIsWholeOrNothing(t *testing.T) {
+	dir := t.TempDir()
+	world, out := filepath.Join(dir, "world"), filepath.Join(dir, "out.zarr")
+	cli(t, "init", world)
+	cli(t, "layer", "add", world, "elevation", "-dtype", "float32", "-native", "1km")
+	across := func(lon string) []string { return []string{"read", world, "elevation", "-bbox", lon, "-o", out} }
+	read := func(ctx context.Context, args []string) error { return run(ctx, args, io.Discard, io.Discard) }
+
+	first := stoppedOnce{ctx, filepath.Join(out, "33", "x", "zarr.json")}
+	if err := read(first, across("11.9,47,12.1,47.1")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a read that was stopped: %v", err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("it left the store: %v", err)
+	}
+	cli(t, across("11.9,47,12.1,47.1")...) // zones 32 and 33
+	before := files(t, out)
+
+	second := stoppedOnce{ctx, filepath.Join(out, "35", "x", "zarr.json")}
+	if err := read(second, across("23.9,47,24.1,47.1")); !errors.Is(err, context.Canceled) { // 34 and 35
+		t.Fatalf("a read that was stopped: %v", err)
+	}
+	if err := read(ctx, across("17.9,47,18.1,47.1")); !errors.Is(err, zarr.ErrExists) { // 33 and 34
+		t.Errorf("a read of a zone that is there: %v", err)
+	}
+	if after := files(t, out); !maps.Equal(before, after) {
+		t.Errorf("the store has %d files, and had %d others", len(after), len(before))
+	}
+	cli(t, across("23.9,47,24.1,47.1")...)
+	g, err := zarr.OpenGroup(ctx, zarr.NewLocalStore(out), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, err := g.Members(ctx)
+	if err != nil || len(members) != 4 {
+		t.Errorf("the store lists %d zones, %v", len(members), err)
 	}
 }
