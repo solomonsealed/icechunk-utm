@@ -18,6 +18,7 @@ import (
 	"github.com/solomonsealed/icechunk-go/storage"
 	utmdb "github.com/solomonsealed/icechunk-utm"
 	"github.com/solomonsealed/icechunk-utm/space"
+	"github.com/solomonsealed/icechunk-utm/warp"
 	zarr "github.com/solomonsealed/zarr-go"
 )
 
@@ -72,6 +73,18 @@ func TestValidate(t *testing.T) {
 		if !errors.Is(err, ErrInvalid) || !Permanent(err) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want ErrInvalid about %s", s, err, want)
 		}
+	}
+}
+
+// A cell that lies over more raster cells than a job may hold stays too large.
+func TestTooLargeIsPermanent(t *testing.T) {
+	for _, err := range []error{utmdb.ErrTooLarge, warp.ErrTooLarge} {
+		if !Permanent(fmt.Errorf("zone 32: %w", err)) {
+			t.Errorf("%v is tried again", err)
+		}
+	}
+	if Permanent(context.DeadlineExceeded) {
+		t.Error("a timeout is not tried again")
 	}
 }
 
