@@ -76,6 +76,11 @@ configured limit, it returns an error. A bounded catalog sample can wrap
 the router's `CoverageAt` to intersect the covered footprints with the
 chosen scope, keeping the full router for `Fill` and its source halo.
 
+Neighbouring windows need the same blocks of a tile, and so do the pieces in
+which a window at a pole is filled. A router therefore keeps decoded blocks,
+in the type of the tile, up to `BlockBytes`. Zero stands for 256 MiB, and a
+negative number keeps none.
+
 ## Downloaded catalog files
 
 For a local ingest of the downloaded public tiles, retain the original
@@ -113,7 +118,7 @@ metadata retained by the same bounded raster cache. Verification results
 survive metadata-cache eviction for the lifetime of the router. No network
 client is needed. `MaxOpenFiles` bounds concurrently open TIFF descriptors
 for both hashes and range reads; the default is four. `MaxWindows`,
-`CacheTiles` and `MaxTilesPerWindow` retain their usual meanings. The optional
+`CacheTiles`, `MaxTilesPerWindow` and `BlockBytes` retain their usual meanings. The optional
 `MaxVerifyBytes`, `MaxRangeReads` and `MaxRangeBytes` reserve the chosen
 cumulative budgets before reading. A canceled verification gives its bytes
 back, because another caller may have to begin it again. `Stats` reports unique
@@ -159,9 +164,9 @@ the local ingest lock.
 The full local-file polar proof uses 92 synthetic 3600×360 COGs, each with
 1024-pixel blocks, and sets the verification budget to the exact sum of
 their sizes. It filled all 1,000,000 cells of a native UPS chunk in about
-113 seconds. All 92 files were verified once (3,887,276 bytes), including
-across raster-cache eviction, and the fill made 6,319 local range reads
-for 75,693,631 bytes. A further near-pole sample succeeded with the already
+62 seconds. All 92 files were verified once (3,887,276 bytes), including
+across raster-cache eviction, and the fill made 2,121 local range reads
+for 33,647,334 bytes. A further near-pole sample succeeded with the already
 exhausted verification budget. These timings and read counts use constant
 compressed synthetic files. Reproduce this local-only opt-in check with:
 

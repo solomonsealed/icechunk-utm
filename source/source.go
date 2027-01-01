@@ -197,11 +197,19 @@ type RasterOptions struct {
 	Geoids []Geoid
 	// MaxCells limits one read: warp.MaxReadCells if zero.
 	MaxCells int
+	// Cache, if set, keeps decoded chunks of the raster from one fill to the
+	// next. A fill whose chunks don't all fit in it reads without it.
+	Cache *BlockCache
+	// CacheKey, if set, names the dataset in the cache, so that a raster that is
+	// opened again finds the chunks of the first. Only datasets with the same
+	// cells may have the same key.
+	CacheKey string
 }
 
 // Raster is a variable of a geozarr-go Dataset as a source: Zarr, Icechunk, or
 // anything else geozarr-go can open.
 type Raster struct {
+	id     any // in the cache
 	opts   RasterOptions
 	v      *geozarr.Variable
 	grid   space.Grid
@@ -233,7 +241,7 @@ func NewRaster(ctx context.Context, ds *geozarr.Dataset, name string, opts *Rast
 	if err != nil {
 		return nil, err
 	}
-	s := &Raster{opts: *opts, v: v, ry: -1, rx: -1}
+	s := &Raster{id: &rasterID{}, opts: *opts, v: v, ry: -1, rx: -1}
 	s.start, s.count = make([]uint64, len(v.Dims)), make([]uint64, len(v.Dims))
 	for i, d := range v.Dims {
 		switch d {
@@ -251,6 +259,9 @@ func NewRaster(ctx context.Context, ds *geozarr.Dataset, name string, opts *Rast
 	}
 	if s.ry < 0 || s.rx < 0 || s.ry > s.rx {
 		return nil, fmt.Errorf("source: variable %q has dimensions %v, want y before x", name, v.Dims)
+	}
+	if opts.CacheKey != "" {
+		s.id = fmt.Sprintf("%q %q %d", opts.CacheKey, name, s.start)
 	}
 	s.grid = space.Grid{CRS: crs, Transform: t, Rows: g.Height, Cols: g.Width}
 	s.frame = FrameOf(crs, "", opts.Frame)
@@ -308,9 +319,32 @@ func (s *Raster) Shift(vertical string) (Source, error) {
 func (s *Raster) Grid() space.Grid { return s.grid }
 
 func (s *Raster) read(ctx context.Context, row, col, rows, cols int) ([]float64, error) {
+	r := region{row, col, rows, cols}
+	values, err := s.readValues(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	out, err := values.Float64s()
+	if err != nil {
+		return nil, err
+	}
+	maskNoData(out, s.opts.NoData)
+	return out, nil
+}
+
+func (s *Raster) readValues(ctx context.Context, r region) (*zarr.NDArray, error) {
+	if s.opts.Cache != nil {
+		if b, ok := s.blocksOf(r); ok {
+			return s.readCached(ctx, r, b)
+		}
+	}
+	return s.readRegion(ctx, r)
+}
+
+func (s *Raster) readRegion(ctx context.Context, r region) (*zarr.NDArray, error) {
 	start, count := append([]uint64(nil), s.start...), append([]uint64(nil), s.count...)
-	start[s.ry], count[s.ry] = uint64(row), uint64(rows)
-	start[s.rx], count[s.rx] = uint64(col), uint64(cols)
+	start[s.ry], count[s.ry] = uint64(r.row), uint64(r.rows)
+	start[s.rx], count[s.rx] = uint64(r.col), uint64(r.cols)
 	d, err := s.v.ReadRegion(ctx, start, count)
 	if err != nil {
 		return nil, err
@@ -318,12 +352,7 @@ func (s *Raster) read(ctx context.Context, row, col, rows, cols int) ([]float64,
 	if d.Values == nil {
 		return nil, fmt.Errorf("source: variable %q doesn't decode to numbers", s.v.Name)
 	}
-	out, err := d.Values.Float64s()
-	if err != nil {
-		return nil, err
-	}
-	maskNoData(out, s.opts.NoData)
-	return out, nil
+	return d.Values, nil
 }
 
 // Fill implements utmdb.Source.

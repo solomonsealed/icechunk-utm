@@ -32,6 +32,8 @@ type LocalOptions struct {
 	MaxVerifyBytes    uint64
 	MaxRangeReads     uint64
 	MaxRangeBytes     uint64
+	// BlockBytes is Options.BlockBytes.
+	BlockBytes int64
 }
 
 // LocalStats reports this router's verification and range-read work.
@@ -93,7 +95,7 @@ func NewLocalRouter(ctx context.Context, c *Catalog, d *Downloads, tilesRoot str
 	if err != nil {
 		return nil, err
 	}
-	files := &localFiles{root: root, downloads: d, opts: o, slots: make(chan struct{}, o.MaxOpenFiles), verified: make(map[string]os.FileInfo)}
+	files := &localFiles{root: root, blocks: blockCache(o.BlockBytes), downloads: d, opts: o, slots: make(chan struct{}, o.MaxOpenFiles), verified: make(map[string]os.FileInfo)}
 	files.verifyBuffers.New = func() any { return make([]byte, 1<<20) }
 	r, err := newRouter(ctx, c, o.MaxTilesPerWindow, o.MaxWindows, o.CacheTiles, files.open)
 	if err != nil {
@@ -134,6 +136,7 @@ func (r *LocalRouter) CheckFiles(ctx context.Context) error {
 
 type localFiles struct {
 	root          *os.Root
+	blocks        *source.BlockCache
 	downloads     *Downloads
 	opts          LocalOptions
 	slots         chan struct{}
@@ -154,7 +157,7 @@ func (s *localFiles) open(ctx context.Context, t Tile) (*source.Raster, error) {
 		return nil, err
 	}
 	frame := copernicusFrame()
-	return source.NewRaster(ctx, ds, cogsrc.DataName, &source.RasterOptions{Frame: &frame})
+	return source.NewRaster(ctx, ds, cogsrc.DataName, &source.RasterOptions{Frame: &frame, Cache: s.blocks, CacheKey: t.Key})
 }
 
 func checkSize(t Tile, info os.FileInfo) error {
