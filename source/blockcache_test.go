@@ -141,8 +141,8 @@ func TestBlockCacheValues(t *testing.T) {
 					})
 				}
 				wg.Wait()
-				if cache.used > cache.max || len(cache.loads) != 0 || len(cache.blocks) != cache.lru.Len() {
-					t.Errorf("%d bytes in %d blocks, over %d; %d loads", cache.used, len(cache.blocks), cache.max, len(cache.loads))
+				if n, used := cache.blocks.Held(); used > limit || n == 0 && limit == 1<<20 {
+					t.Errorf("limit %d: %d bytes in %d blocks", limit, used, n)
 				}
 			}
 		})

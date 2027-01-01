@@ -1,13 +1,12 @@
 package source
 
 import (
-	"container/list"
 	"context"
 	"fmt"
 	"slices"
-	"sync"
 
-	"github.com/solomonsealed/zarr-go"
+	"github.com/solomonsealed/icechunk-utm/internal/cache"
+	zarr "github.com/solomonsealed/zarr-go"
 )
 
 // A BlockCache keeps decoded chunks of rasters between fills. A window seldom
@@ -16,12 +15,7 @@ import (
 // It is safe for concurrent use, and callers that need a chunk at the same time
 // share its load.
 type BlockCache struct {
-	mu     sync.Mutex
-	max    int64
-	used   int64
-	lru    list.List // of *cachedBlock, the one used last first
-	blocks map[blockID]*list.Element
-	loads  map[blockID]chan struct{} // closed when the load ends
+	blocks *cache.Cache[blockID, *zarr.NDArray]
 }
 
 type blockID struct {
@@ -32,56 +26,10 @@ type blockID struct {
 // rasterID tells rasters apart by address. Copies of a Raster share it.
 type rasterID struct{ _ byte }
 
-type cachedBlock struct {
-	id     blockID
-	values *zarr.NDArray
-}
-
-// blockOverhead is about what the cache needs for a block besides its cells.
-const blockOverhead = 256
-
-func (b *cachedBlock) size() int64 { return int64(len(b.values.Data)) + blockOverhead }
-
 // NewBlockCache returns a cache that holds up to maxBytes of decoded cells, in
 // the type that the raster decodes to.
 func NewBlockCache(maxBytes int64) *BlockCache {
-	return &BlockCache{max: maxBytes, blocks: map[blockID]*list.Element{}, loads: map[blockID]chan struct{}{}}
-}
-
-// claim returns a block, or a channel that is closed once another caller's load
-// of it has ended. If it returns neither, the caller has to load the block and
-// call finish.
-func (c *BlockCache) claim(id blockID) (values *zarr.NDArray, loading <-chan struct{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e := c.blocks[id]; e != nil {
-		c.lru.MoveToFront(e)
-		return e.Value.(*cachedBlock).values, nil
-	}
-	if l := c.loads[id]; l != nil {
-		return nil, l
-	}
-	c.loads[id] = make(chan struct{})
-	return nil, nil
-}
-
-// finish ends a load. It keeps the block, or nothing if values is nil because
-// the load failed.
-func (c *BlockCache) finish(id blockID, values *zarr.NDArray) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	close(c.loads[id])
-	delete(c.loads, id)
-	if values == nil {
-		return
-	}
-	b := &cachedBlock{id, values}
-	c.blocks[id] = c.lru.PushFront(b)
-	for c.used += b.size(); c.used > c.max; {
-		old := c.lru.Remove(c.lru.Back()).(*cachedBlock)
-		delete(c.blocks, old.id)
-		c.used -= old.size()
-	}
+	return &BlockCache{cache.New[blockID](maxBytes, func(v *zarr.NDArray) int64 { return int64(len(v.Data)) })}
 }
 
 // A region is a rectangle of a raster's cells.
@@ -108,7 +56,8 @@ func (s *Raster) blocksOf(r region) (blocks, bool) {
 	if dt, err := zarr.ParseDataType(s.v.DataType()); err == nil && dt.Size > 0 {
 		size = dt.Size
 	}
-	return b, float64(b.nr*b.nc)*(float64(b.h*b.w)*float64(size)+blockOverhead) <= float64(s.opts.Cache.max)
+	n := b.nr * b.nc
+	return b, s.opts.Cache.blocks.Fits(n, float64(n)*float64(b.h*b.w)*float64(size))
 }
 
 func (b blocks) id(i int) blockID { return blockID{b.s.id, b.r0 + i/b.nc, b.c0 + i%b.nc} }
@@ -123,7 +72,7 @@ func (b blocks) region(i int) region {
 // readCached assembles a region from blocks, and loads those that the cache
 // lacks.
 func (s *Raster) readCached(ctx context.Context, r region, b blocks) (*zarr.NDArray, error) {
-	cache, got := s.opts.Cache, make([]*zarr.NDArray, b.nr*b.nc)
+	kept, got := s.opts.Cache.blocks, make([]*zarr.NDArray, b.nr*b.nc)
 	for {
 		var missing []int
 		var other <-chan struct{}
@@ -131,9 +80,9 @@ func (s *Raster) readCached(ctx context.Context, r region, b blocks) (*zarr.NDAr
 			if got[i] != nil {
 				continue
 			}
-			values, loading := cache.claim(b.id(i))
+			values, loading, ok := kept.Claim(b.id(i))
 			switch {
-			case values != nil:
+			case ok:
 				got[i] = values
 			case loading != nil:
 				other = loading
@@ -144,7 +93,7 @@ func (s *Raster) readCached(ctx context.Context, r region, b blocks) (*zarr.NDAr
 		if len(missing) > 0 {
 			err := b.load(ctx, got, missing)
 			for _, i := range missing {
-				cache.finish(b.id(i), got[i])
+				kept.Finish(b.id(i), got[i], got[i] != nil)
 			}
 			if err != nil {
 				return nil, err

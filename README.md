@@ -129,6 +129,10 @@ For a ground DEM, set `Options.Fields` to `las.Classification` and use
 `Options.Keep` to select class 2. A second source with `grid.Count` can write
 the point counts to an extra variable in the same update.
 
+A source keeps up to 64 MiB of decoded nodes for its next windows. Give sources of
+the same file one `copcsrc.Cache` in `Options.Cache`, and the nodes are decoded once
+for all of them if they fit.
+
 For USGS 3DEP files labelled NAD83, identify the NAD83(2011) realization in
 `Options.Frame`. Provide the geoid grids in `Options.Geoids` when converting
 NAVD88 heights into the layer's vertical datum. The adapter uses the file's
