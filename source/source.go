@@ -5,6 +5,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -195,7 +196,8 @@ type RasterOptions struct {
 	// Geoids relate the vertical datums Shift moves heights between, the
 	// raster's and its layer's, to ellipsoidal heights.
 	Geoids []Geoid
-	// MaxCells limits one read: warp.MaxReadCells if zero.
+	// MaxCells limits one read: warp.MaxReadCells if zero. A window that needs
+	// more is filled in pieces.
 	MaxCells int
 	// Cache, if set, keeps decoded chunks of the raster from one fill to the
 	// next. A fill whose chunks don't all fit in it reads without it.
@@ -355,8 +357,43 @@ func (s *Raster) readRegion(ctx context.Context, r region) (*zarr.NDArray, error
 	return d.Values, nil
 }
 
-// Fill implements utmdb.Source.
+// Fill implements utmdb.Source. Where more raster cells lie under a window than
+// one read may hold, as when the raster is much finer than the grid, it fills
+// the window by halves.
 func (s *Raster) Fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error {
+	err := s.fill(ctx, w, dst, valid)
+	if !errors.Is(err, warp.ErrTooLarge) || w.Rows <= 1 && w.Cols <= 1 {
+		return err
+	}
+	a, b := w, w
+	if w.Rows >= w.Cols {
+		// Whole rows follow each other in dst, so each half has a part of it.
+		a.Rows = w.Rows / 2
+		b.Row, b.Rows = w.Row+a.Rows, w.Rows-a.Rows
+		if err := s.Fill(ctx, a, dst[:a.Len()], valid[:a.Len()]); err != nil {
+			return err
+		}
+		return s.Fill(ctx, b, dst[a.Len():w.Len()], valid[a.Len():w.Len()])
+	}
+	a.Cols = w.Cols / 2
+	b.Col, b.Cols = w.Col+a.Cols, w.Cols-a.Cols
+	for _, half := range [2]space.Window{a, b} {
+		values, filled := make([]float64, half.Len()), make([]bool, half.Len())
+		if err := s.Fill(ctx, half, values, filled); err != nil {
+			return err
+		}
+		for row := range half.Rows {
+			for col := range half.Cols {
+				if i, j := row*half.Cols+col, row*w.Cols+half.Col-w.Col+col; filled[i] {
+					dst[j], valid[j] = values[i], true
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Raster) fill(ctx context.Context, w space.Window, dst []float64, valid []bool) error {
 	r := &warp.Raster{Grid: s.grid, Read: s.read, MaxCells: s.opts.MaxCells}
 	if s.shift == nil {
 		return warp.Fill(ctx, r, s.opts.Kernel, w.Grid(), nil, dst, valid)

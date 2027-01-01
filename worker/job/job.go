@@ -265,10 +265,14 @@ func kernel(name string) (warp.Kernel, error) {
 	return 0, fmt.Errorf("%w: kernel %q: use bilinear, nearest or mode", ErrInvalid, name)
 }
 
+// maxRasterCells is how many cells of a raster a job holds at a time: 16 MB as
+// float64. An isolate has 128 MB for everything.
+const maxRasterCells = 2 << 20
+
 // Permanent reports whether a job that failed with err would fail again
 // however often it ran, so the queue should not retry it.
 func Permanent(err error) bool {
-	for _, e := range []error{ErrInvalid, utmdb.ErrTooLarge, utmdb.ErrNoLayer, utmdb.ErrInvalidLayer,
+	for _, e := range []error{ErrInvalid, utmdb.ErrTooLarge, warp.ErrTooLarge, utmdb.ErrNoLayer, utmdb.ErrInvalidLayer,
 		utmdb.ErrFrame, utmdb.ErrZone, utmdb.ErrRange, utmdb.ErrMetadata, utmdb.ErrNotGrid,
 		icechunk.ErrRefNotFound} {
 		if errors.Is(err, e) {
@@ -449,7 +453,7 @@ func (r *Runner) source(ctx context.Context, s Source) (utmdb.Source, string, er
 		return nil, "", err
 	}
 	k, _ := kernel(ic.Kernel)
-	raster, err := source.NewRaster(ctx, ds, ic.Variable, &source.RasterOptions{At: ic.At, Kernel: k, NoData: ic.NoData})
+	raster, err := source.NewRaster(ctx, ds, ic.Variable, &source.RasterOptions{At: ic.At, Kernel: k, NoData: ic.NoData, MaxCells: maxRasterCells})
 	if err != nil {
 		return nil, "", err
 	}

@@ -378,9 +378,10 @@ Other things to know:
   which takes memory in proportion to their chunks.
 - A rebuild from nothing doesn't clear overview cells whose fine chunks were deleted.
   Rebuilds that follow an earlier one do.
-- `warp` holds the raster cells a chunk needs in memory, up to a limit it enforces. A
-  source much finer than the layer, or a fine lat/lon grid under a polar window, hits
-  the limit and fails rather than running out of memory.
+- `warp` holds the raster cells a window needs in memory, up to a limit it enforces
+  (`RasterOptions.MaxCells`). Under a source much finer than the layer, or a fine
+  lat/lon grid under a polar window, a chunk can need more. `source.Raster` then fills
+  it in pieces. The mosaics in `source` fail, apart from the GLO-30 routers.
 - Neighbouring grid chunks often need the same chunks of a raster. With a
   `source.BlockCache` in `RasterOptions.Cache`, they are fetched and decoded once.
   `icechunk-utm update` and the GLO-30 routers keep up to 256 MiB of them. Other
