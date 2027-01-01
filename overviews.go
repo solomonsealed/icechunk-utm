@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	icechunk "github.com/solomonsealed/icechunk-go"
 	"github.com/solomonsealed/icechunk-go/icezarr"
@@ -41,15 +44,23 @@ type OverviewOptions struct {
 	// with ErrConflict without retrying or rebasing.
 	ExpectedSnapshot icechunk.SnapshotID
 	// Progress reports each successfully processed parent chunk, including
-	// chunks that did not change. The callback runs before the zone commit.
+	// chunks that did not change. The callback runs before the zone commit, and
+	// never twice at once.
 	Progress func(zone space.Zone, level space.Level)
+	// Concurrency is the fine chunks worked on at once, so that requests to an
+	// object store overlap. 1 if zero, as in a Worker, which has one core and 128
+	// MB. Each takes a fine and a coarse chunk and 8 bytes a cell: about 40 MB of
+	// the process with float32 chunks of 1000 × 1000 cells. What is stored and
+	// which error is returned don't depend on it.
+	Concurrency int
 }
 
 // RebuildOverviews catches a layer's overviews up with its native level, in a
 // commit of its own, whose metadata names the snapshot it reflects. It holds one
-// fine and one coarse chunk at a time, rebuilds only the blocks under changed
-// chunks, and stops going up when a block didn't change. Reads of coarse levels
-// lag until it runs, so cut tags after it.
+// fine and one coarse chunk at a time, or up to OverviewOptions.Concurrency of
+// each, rebuilds only the blocks under changed chunks, and stops going up when a
+// block didn't change. Reads of coarse levels lag until it runs, so cut tags
+// after it.
 func (db *DB) RebuildOverviews(ctx context.Context, layer string, opts *OverviewOptions) (*Result, error) {
 	if opts == nil {
 		opts = &OverviewOptions{}
@@ -163,7 +174,7 @@ func (db *DB) rebuild(ctx context.Context, layer string, opts *OverviewOptions) 
 				if !ok {
 					break
 				}
-				next, err := rebuildLevel(ctx, s, l, z, v, fine, parent, factor, dirty, opts.Progress)
+				next, err := rebuildLevel(ctx, s, l, z, v, fine, parent, factor, dirty, opts)
 				if err != nil {
 					return nil, err
 				}
@@ -385,9 +396,23 @@ func sameManifests(a, b *icechunk.Node) bool {
 	return true
 }
 
+// A coarseChunk is being rebuilt. The first of the changed fine chunks under it
+// to be worked on has it read, and the last to be done has it written.
+type coarseChunk struct {
+	coords       []uint32
+	fine         [][]uint32
+	start, count []uint64
+
+	read    sync.Once
+	cells   *zarr.NDArray
+	err     error
+	left    atomic.Int64 // fine chunks not done
+	changed atomic.Bool
+}
+
 // rebuildLevel recomputes the blocks of a coarse level under changed fine
 // chunks, and returns the coarse chunks that changed.
-func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z space.Zone, v varInfo, fine, coarse space.Level, factor int, dirty [][]uint32, progress func(space.Zone, space.Level)) ([][]uint32, error) {
+func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z space.Zone, v varInfo, fine, coarse space.Level, factor int, dirty [][]uint32, opts *OverviewOptions) ([][]uint32, error) {
 	fa, err := icezarr.OpenArray(ctx, s, arrayPath(z, l.Name, fine, v.Name), nil)
 	if err != nil {
 		return nil, err
@@ -406,99 +431,163 @@ func rebuildLevel(ctx context.Context, s *icechunk.Session, l *layerInfo, z spac
 	}
 	lead := len(l.Dims)
 	f := uint32(factor)
-	groups := map[string][][]uint32{}
-	parents := map[string][]uint32{}
+	parents := map[string]*coarseChunk{}
 	for _, d := range dirty {
-		p := slices.Clone(d)
-		p[lead], p[lead+1] = d[lead]/f, d[lead+1]/f
-		k := coordsKey(p)
-		parents[k] = p
-		groups[k] = append(groups[k], d)
+		c := slices.Clone(d)
+		c[lead], c[lead+1] = d[lead]/f, d[lead+1]/f
+		k := coordsKey(c)
+		if parents[k] == nil {
+			parents[k] = &coarseChunk{coords: c}
+		}
+		parents[k].fine = append(parents[k].fine, d)
 	}
-	keys := make([]string, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
+	type task struct {
+		p    *coarseChunk
+		fine []uint32
 	}
-	slices.Sort(keys)
+	var tasks []task
+	keys := slices.Sorted(maps.Keys(parents))
+	for _, k := range keys {
+		p := parents[k]
+		p.start, p.count = chunkRegion(ca, p.coords)
+		p.left.Store(int64(len(p.fine)))
+		for _, d := range p.fine {
+			tasks = append(tasks, task{p, d})
+		}
+	}
 
-	var (
-		out       [][]uint32
-		src       []float64
-		block     []float64
-		tmp       [8]byte
-		aggregate = overview.Mean
-	)
+	aggregate := overview.Mean
 	switch v.Aggregate {
 	case Mode:
 		aggregate = overview.Mode
 	case Sum:
 		aggregate = overview.Sum
 	}
-	for _, k := range keys {
-		p := parents[k]
-		cStart, cCount := chunkRegion(ca, p)
-		nd, err := ca.Read(ctx, cStart, cCount)
-		if err != nil {
-			return nil, err
+	workers := min(max(opts.Concurrency, 1), len(tasks))
+	scratch := make([]struct{ src, block []float64 }, workers)
+	var progress sync.Mutex
+	err = inOrder(ctx, len(tasks), workers, func(worker, i int) error {
+		p, d, b := tasks[i].p, tasks[i].fine, &scratch[worker]
+		p.read.Do(func() { p.cells, p.err = ca.Read(ctx, p.start, p.count) })
+		if p.err != nil {
+			return p.err
 		}
 		layers := 1 // cells along the dimensions before (y, x)
 		for i := range lead {
-			layers *= int(cCount[i])
+			layers *= int(p.count[i])
 		}
-		cRows, cCols := int(cCount[lead]), int(cCount[lead+1])
+		cRows, cCols := int(p.count[lead]), int(p.count[lead+1])
+		fStart, fCount := chunkRegion(fa, d)
+		fnd, err := fa.Read(ctx, fStart, fCount)
+		if err != nil {
+			return err
+		}
+		fRows, fCols := int(fCount[lead]), int(fCount[lead+1])
+		if fRows%factor != 0 || fCols%factor != 0 {
+			return fmt.Errorf("utmdb: chunk %v of %s isn't a multiple of %d", d, fine, factor)
+		}
+		n := fRows * fCols
+		if cap(b.src) < n {
+			b.src = make([]float64, n)
+		}
+		src := b.src[:n]
+		bRows, bCols := fRows/factor, fCols/factor
+		if cap(b.block) < bRows*bCols {
+			b.block = make([]float64, bRows*bCols)
+		}
+		block := b.block[:bRows*bCols]
+		// The block's first cell in the coarse chunk's own coordinates.
+		rowOff := int(fStart[lead]/uint64(factor) - p.start[lead])
+		colOff := int(fStart[lead+1]/uint64(factor) - p.start[lead+1])
+		var tmp [8]byte
 		changed := false
-		for _, d := range groups[k] {
-			fStart, fCount := chunkRegion(fa, d)
-			fnd, err := fa.Read(ctx, fStart, fCount)
-			if err != nil {
-				return nil, err
-			}
-			fRows, fCols := int(fCount[lead]), int(fCount[lead+1])
-			if fRows%factor != 0 || fCols%factor != 0 {
-				return nil, fmt.Errorf("utmdb: chunk %v of %s isn't a multiple of %d", d, fine, factor)
-			}
-			n := fRows * fCols
-			if cap(src) < n {
-				src = make([]float64, n)
-			}
-			src = src[:n]
-			bRows, bCols := fRows/factor, fCols/factor
-			if cap(block) < bRows*bCols {
-				block = make([]float64, bRows*bCols)
-			}
-			block = block[:bRows*bCols]
-			// The block's first cell in the coarse chunk's own coordinates.
-			rowOff := int(fStart[lead]/uint64(factor) - cStart[lead])
-			colOff := int(fStart[lead+1]/uint64(factor) - cStart[lead+1])
-			for t := range layers {
-				fc.decode(src, fnd.Data[t*n*fc.size:])
-				aggregate(src, fRows, fCols, factor, block)
-				for r := range bRows {
-					for c := range bCols {
-						j := t*cRows*cCols + (r+rowOff)*cCols + c + colOff
-						if err := cc.encode(tmp[:], 0, block[r*bCols+c]); err != nil {
-							return nil, fmt.Errorf("%s level %s zone %s: %w", l.Name, coarse, z, err)
-						}
-						e := nd.Data[j*cc.size : (j+1)*cc.size]
-						if !bytes.Equal(e, tmp[:cc.size]) {
-							copy(e, tmp[:cc.size])
-							changed = true
-						}
+		for t := range layers {
+			fc.decode(src, fnd.Data[t*n*fc.size:])
+			aggregate(src, fRows, fCols, factor, block)
+			for r := range bRows {
+				for c := range bCols {
+					j := t*cRows*cCols + (r+rowOff)*cCols + c + colOff
+					if err := cc.encode(tmp[:], 0, block[r*bCols+c]); err != nil {
+						return fmt.Errorf("%s level %s zone %s: %w", l.Name, coarse, z, err)
+					}
+					e := p.cells.Data[j*cc.size : (j+1)*cc.size]
+					if !bytes.Equal(e, tmp[:cc.size]) {
+						copy(e, tmp[:cc.size])
+						changed = true
 					}
 				}
 			}
 		}
 		if changed {
-			if err := ca.Write(ctx, cStart, nd); err != nil {
-				return nil, err
-			}
-			out = append(out, p)
+			p.changed.Store(true)
 		}
-		if progress != nil {
-			progress(z, coarse)
+		if p.left.Add(-1) > 0 {
+			return nil
+		}
+		if p.changed.Load() {
+			if err := ca.Write(ctx, p.start, p.cells); err != nil {
+				return err
+			}
+		}
+		p.cells = nil
+		if opts.Progress != nil {
+			progress.Lock()
+			defer progress.Unlock()
+			opts.Progress(z, coarse)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out [][]uint32
+	for _, k := range keys {
+		if parents[k].changed.Load() {
+			out = append(out, parents[k].coords)
 		}
 	}
 	return out, nil
+}
+
+// inOrder calls do for 0 to n-1 in that order, up to workers of them at once,
+// and tells it which worker it is. It returns the error a loop would: after a
+// failure it begins no more calls, but lets those before the failed one end, and
+// the first of them that failed counts. The caller's goroutine is a worker.
+func inOrder(ctx context.Context, n, workers int, do func(worker, i int) error) error {
+	var (
+		mu    sync.Mutex
+		next  int
+		first error // of call n, if one failed
+		wg    sync.WaitGroup
+	)
+	work := func(worker int) {
+		for {
+			mu.Lock()
+			i, more := next, next < n
+			next++
+			mu.Unlock()
+			if !more {
+				return
+			}
+			err := ctx.Err()
+			if err == nil {
+				err = do(worker, i)
+			}
+			if err != nil {
+				mu.Lock()
+				if i < n {
+					n, first = i, err
+				}
+				mu.Unlock()
+			}
+		}
+	}
+	for w := 1; w < workers; w++ {
+		wg.Go(func() { work(w) })
+	}
+	work(0)
+	wg.Wait()
+	return first
 }
 
 // chunkRegion returns the in-bounds region of a chunk of an array.

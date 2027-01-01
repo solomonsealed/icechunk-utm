@@ -225,7 +225,8 @@ Each zone's commit records the lock's hash on the layer's group in that zone. Ru
 the same call again after a failure, and it skips the zones that finished. The lock
 is stored once, as `sources/<source>/<hash>.lock.json`. Commit metadata holds only
 its hash. Once every zone is done, `Ingest` tags the tip `ingest/<source>/<date>`.
-Rebuild overviews after it, then cut a release tag such as `v2026.12`.
+Rebuild overviews after it, then cut a release tag such as `v2026.12`. On an object
+store, `OverviewOptions.Concurrency` makes the requests of the rebuild overlap.
 
 `IngestOptions.Zones` splits an ingest across calls. Each call commits the zones
 it is given and skips those already done. The call that finishes the last zone of

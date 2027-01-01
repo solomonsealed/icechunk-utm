@@ -3,13 +3,16 @@ package utmdb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	geozarr "github.com/solomonsealed/geozarr-go"
 	"github.com/solomonsealed/geozarr-go/icechunksrc"
@@ -354,6 +357,191 @@ func TestRebuildAfterAnyHistory(t *testing.T) {
 		want := dump(t, full, "surface", space.M10.Overviews(), spreadLayer.Zones)
 		if len(want) == 0 || !maps.EqualFunc(got, want, slices.Equal[[]byte]) {
 			t.Errorf("%s: the %d overview chunks differ from the %d of a rebuild from nothing", step.name, len(got), len(want))
+		}
+	}
+}
+
+// chunkStore counts the requests for chunks in flight. It can hold them back
+// until some number is, and let a hook fail them.
+type chunkStore struct {
+	*storage.Memory
+	hook func(key string) error
+
+	mu             sync.Mutex
+	inFlight, most int
+	gate           int           // nothing is held back at 0
+	opened         chan struct{} // once gate requests were in flight
+}
+
+func (c *chunkStore) request(key string) (done func(), err error) {
+	if !strings.HasPrefix(key, "chunks/") {
+		return func() {}, nil
+	}
+	c.mu.Lock()
+	c.inFlight++
+	c.most = max(c.most, c.inFlight)
+	open := func() {
+		if c.gate > 0 {
+			c.gate = 0
+			close(c.opened)
+		}
+	}
+	if c.inFlight == c.gate {
+		open()
+	}
+	held := c.gate > 0
+	c.mu.Unlock()
+	if held {
+		select {
+		case <-c.opened:
+		case <-time.After(10 * time.Second): // too few come, which c.most tells
+			c.mu.Lock()
+			open()
+			c.mu.Unlock()
+		}
+	}
+	if c.hook != nil {
+		err = c.hook(key)
+	}
+	return func() {
+		c.mu.Lock()
+		c.inFlight--
+		c.mu.Unlock()
+	}, err
+}
+
+func (c *chunkStore) Get(ctx context.Context, key string, o *storage.GetOptions) ([]byte, error) {
+	done, err := c.request(key)
+	defer done()
+	if err != nil {
+		return nil, err
+	}
+	return c.Memory.Get(ctx, key, o)
+}
+
+func (c *chunkStore) Put(ctx context.Context, key string, data []byte, o *storage.PutOptions) (string, error) {
+	done, err := c.request(key)
+	defer done()
+	if err != nil {
+		return "", err
+	}
+	return c.Memory.Put(ctx, key, data, o)
+}
+
+// denseLayer returns a grid with a layer of about 100 native chunks side by side.
+func denseLayer(t *testing.T) (*DB, *chunkStore) {
+	t.Helper()
+	st := &chunkStore{Memory: storage.NewMemory(nil)}
+	db, err := Create(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateLayer(ctx, spreadLayer); err != nil {
+		t.Fatal(err)
+	}
+	box := space.Box{West: 15, South: 47, East: 15.3, North: 47.2}
+	if _, err := db.Update(ctx, &UpdateOptions{Concurrency: 4}, Patch{Layer: "surface", Source: cellSource{box}}); err != nil {
+		t.Fatal(err)
+	}
+	return db, st
+}
+
+// cellSource answers for the cells of a box with a pattern of its rows and
+// columns, some without data.
+type cellSource struct{ box space.Box }
+
+func (s cellSource) Bounds(context.Context) (space.Box, error) { return s.box, nil }
+func (s cellSource) Frame() space.Frame                        { return space.Frame{Horizontal: space.WGS84} }
+func (s cellSource) Fill(_ context.Context, w space.Window, dst []float64, valid []bool) error {
+	for i := range w.Len() {
+		row, col := w.Row+uint64(i)/w.Cols, w.Col+uint64(i)%w.Cols
+		dst[i], valid[i] = float64((row*row/700+col*31)%255), (row/40+col/60)%5 != 0
+	}
+	return nil
+}
+
+// A rebuild has as many chunk requests in flight as it is told, one by default,
+// and stores the same whatever their number.
+func TestRebuildConcurrency(t *testing.T) {
+	db, st := denseLayer(t)
+	tip, err := db.repo.LookupBranch(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string][]byte
+	var parents int
+	for _, n := range []int{0, 3, 16} {
+		db := &DB{repo: db.repo, Branch: fmt.Sprint("rebuilt-", n)}
+		if err := db.repo.CreateBranch(ctx, db.Branch, tip); err != nil {
+			t.Fatal(err)
+		}
+		st.most, st.gate, st.opened = 0, n, make(chan struct{})
+		reported := 0
+		res, err := db.RebuildOverviews(ctx, "surface", &OverviewOptions{Concurrency: n, Progress: func(space.Zone, space.Level) { reported++ }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.most != max(n, 1) {
+			t.Errorf("concurrency %d: up to %d requests for chunks in flight", n, st.most)
+		}
+		got := dump(t, db, "surface", space.M10.Overviews(), spreadLayer.Zones)
+		if want == nil {
+			want, parents = got, reported
+		}
+		if len(got) == 0 || len(got) != res.Chunks[33] || reported != parents || !maps.EqualFunc(got, want, slices.Equal[[]byte]) {
+			t.Errorf("concurrency %d: %d chunks written, %d stored and %d reported, which differ from the %d and %d of one at a time", n, res.Chunks[33], len(got), reported, len(want), parents)
+		}
+	}
+}
+
+// Chunks that fail give the error that they give one at a time, whichever fails
+// first, and neither they nor a canceled context leave a commit.
+func TestRebuildFailures(t *testing.T) {
+	db, st := denseLayer(t)
+	tip, err := db.repo.LookupBranch(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string // of the chunks read, in order
+	st.hook = func(key string) error { keys = append(keys, key); return nil }
+	if _, err := db.RebuildOverviews(ctx, "surface", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.repo.ResetBranch(ctx, "main", tip); err != nil {
+		t.Fatal(err)
+	}
+
+	early, late := errors.New("the second chunk"), errors.New("the fourth chunk")
+	for _, n := range []int{0, 4} {
+		failed := make(chan struct{})
+		st.hook = func(key string) error {
+			switch key {
+			case keys[1]:
+				if n > 1 { // the fourth fails while this one is being read
+					select {
+					case <-failed:
+						time.Sleep(50 * time.Millisecond)
+					case <-time.After(10 * time.Second):
+					}
+				}
+				return early
+			case keys[3]:
+				close(failed)
+				return late
+			}
+			return nil
+		}
+		if _, err := db.RebuildOverviews(ctx, "surface", &OverviewOptions{Concurrency: n}); !errors.Is(err, early) {
+			t.Errorf("concurrency %d: two chunks failed with %v, want %v", n, err, early)
+		}
+		st.hook = nil
+		canceled, cancel := context.WithCancel(ctx)
+		if _, err := db.RebuildOverviews(canceled, "surface", &OverviewOptions{Concurrency: n, Progress: func(space.Zone, space.Level) { cancel() }}); !errors.Is(err, context.Canceled) {
+			t.Errorf("concurrency %d: canceled, with %v", n, err)
+		}
+		cancel()
+		if now, err := db.repo.LookupBranch(ctx, "main"); err != nil || now != tip {
+			t.Errorf("concurrency %d: a failed rebuild left the branch at %s, not %s (%v)", n, now, tip, err)
 		}
 	}
 }
