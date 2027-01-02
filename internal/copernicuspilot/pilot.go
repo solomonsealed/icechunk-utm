@@ -208,7 +208,7 @@ func Read(ctx context.Context, st storage.Storage, opts *icechunk.Options, refer
 	const x0, y1 = 608600, 7825550
 	row, col, ok := layout.CellOf(x0+12.5, y1-12.5)
 	if !ok || layout.XEdge(col) != x0 || layout.YEdge(row) != y1 {
-		return nil, errors.New("Kvalsund reference does not align with zone 34")
+		return nil, errors.New("the Kvalsund reference does not align with zone 34")
 	}
 	w := space.Window{Zone: Zone, Level: space.M25, Row: row, Col: col, Rows: 100, Cols: 100}
 	piece, err := r.ReadWindow(ctx, "dem", w, nil)

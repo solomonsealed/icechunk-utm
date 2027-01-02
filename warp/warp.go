@@ -289,7 +289,6 @@ type mapping struct {
 	period  int     // raster columns per 360°, 0 if longitude isn't along them
 	rest    float64 // what 360° have more than period, if they aren't whole columns
 	step    int
-	sameCRS bool
 }
 
 func newMapping(r *Raster, g space.Grid) (*mapping, error) {

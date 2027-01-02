@@ -96,7 +96,7 @@ func NewLocalRouter(ctx context.Context, c *Catalog, d *Downloads, tilesRoot str
 		return nil, err
 	}
 	files := &localFiles{root: root, blocks: blockCache(o.BlockBytes), downloads: d, opts: o, slots: make(chan struct{}, o.MaxOpenFiles), verified: make(map[string]os.FileInfo)}
-	files.verifyBuffers.New = func() any { return make([]byte, 1<<20) }
+	files.verifyBuffers.New = func() any { b := make([]byte, 1<<20); return &b }
 	r, err := newRouter(ctx, c, o.MaxTilesPerWindow, o.MaxWindows, o.CacheTiles, files.open)
 	if err != nil {
 		root.Close()
@@ -140,7 +140,7 @@ type localFiles struct {
 	downloads     *Downloads
 	opts          LocalOptions
 	slots         chan struct{}
-	verifyBuffers sync.Pool
+	verifyBuffers sync.Pool  // of *[]byte, so that Put allocates nothing
 	rehash        sync.Mutex // held while a renumbered tile is hashed again
 
 	mu       sync.Mutex
@@ -262,9 +262,9 @@ func (s *localFiles) matchOpen(ctx context.Context, t Tile, f *os.File, info os.
 // bytes. It uses one reusable-size buffer per open descriptor.
 func (s *localFiles) hash(ctx context.Context, t Tile, f *os.File) (bool, error) {
 	h := sha256.New()
-	buffer := s.verifyBuffers.Get().([]byte)
+	buffer := s.verifyBuffers.Get().(*[]byte)
 	defer s.verifyBuffers.Put(buffer)
-	n, err := io.CopyBuffer(h, contextReader{ctx: ctx, r: io.NewSectionReader(f, 0, t.Size)}, buffer)
+	n, err := io.CopyBuffer(h, contextReader{ctx: ctx, r: io.NewSectionReader(f, 0, t.Size)}, *buffer)
 	if err != nil {
 		return false, err
 	}
