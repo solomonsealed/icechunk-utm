@@ -206,7 +206,7 @@ func validateArray(n *icechunk.Node, zone space.Zone, lv space.Level, size uint6
 	}
 	for i, shape := range []uint64{rows, cols} {
 		if n.Array.Shape[i].ArrayLength != shape || uint64(n.Array.Shape[i].NumChunks) != (shape+size-1)/size {
-			return fmt.Errorf("Icechunk grid differs from Zarr layout at %s", n.Path)
+			return fmt.Errorf("the Icechunk grid differs from the Zarr layout at %s", n.Path)
 		}
 	}
 	var transform []float64
